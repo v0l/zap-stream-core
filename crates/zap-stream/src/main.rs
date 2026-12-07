@@ -174,6 +174,11 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             }
+            zap_stream::payments::PaymentBackend::Gateway(_) => {
+                error!(
+                    "--reconcile-payments is not needed with the gateway backend, the poller reconciles"
+                );
+            }
             other => {
                 error!(
                     "--reconcile-payments is only supported for the NWC backend (configured: {:?})",
@@ -187,12 +192,14 @@ async fn main() -> Result<()> {
     let mut tasks = vec![];
 
     //listen for invoice
-    let handler = PaymentHandler::new(
-        overseer.lightning(),
-        overseer.database(),
-        overseer.nostr_client(),
-    );
-    tasks.push(handler.start_payment_handler(shutdown.clone()));
+    let backends = overseer.backends();
+    if let Some(node) = backends.settle_node() {
+        let handler = PaymentHandler::new(node, overseer.database(), overseer.nostr_client());
+        tasks.push(handler.start_payment_handler(shutdown.clone()));
+    }
+    if let Some(gw) = backends.gateway.clone() {
+        tasks.push(gw.start_poller(shutdown.clone()));
+    }
 
     let shutdown_sig = shutdown.clone();
     ctrlc::set_handler(move || {
@@ -232,6 +239,10 @@ async fn main() -> Result<()> {
             overseer.clone(),
         )))
         .merge(ThumbServer::new(settings.output_dir.clone()));
+
+    if let Some(gw) = backends.gateway.clone() {
+        server = server.merge(zap_stream::http::GatewayRouter::new(gw));
+    }
 
     #[cfg(feature = "hls")]
     {

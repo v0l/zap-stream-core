@@ -14,7 +14,7 @@ use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 use zap_stream::admin_api::ZapStreamAdminApiImpl;
 use zap_stream::http::IndexRouter;
-use zap_stream::payments::{PaymentBackend, PaymentHandler, create_lightning};
+use zap_stream::payments::{PaymentBackend, PaymentHandler, create_backends};
 use zap_stream::setup_crypto_provider;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::AxumAdminApi;
@@ -52,6 +52,9 @@ struct Settings {
 
     /// Payment backend config
     payments: PaymentBackend,
+
+    #[serde(default)]
+    zaps: Option<PaymentBackend>,
 
     /// Nostr NSEC for publishing nostr events
     nsec: String,
@@ -190,18 +193,22 @@ async fn main() -> Result<()> {
     client.connect().await;
 
     // connect lightning node
-    let node = create_lightning(&settings.payments, db.clone()).await?;
+    let node = create_backends(&settings.payments, settings.zaps.as_ref(), db.clone()).await?;
 
     // start payment handler
-    let handler = PaymentHandler::new(node.clone(), db.clone(), client.clone());
-    tasks.push(handler.start_payment_handler(shutdown.clone()));
+    if let Some(n) = node.settle_node() {
+        let handler = PaymentHandler::new(n, db.clone(), client.clone());
+        tasks.push(handler.start_payment_handler(shutdown.clone()));
+    }
+    if let Some(gw) = node.gateway.clone() {
+        tasks.push(gw.start_poller(shutdown.clone()));
+    }
 
     // create stream manager to track active stream info
     let stream_manager = StreamManager::new("zap-stream-cf".to_string());
 
     // start http server
-    let admin_api_impl =
-        ZapStreamAdminApiImpl::new(
+    let admin_api_impl = ZapStreamAdminApiImpl::new(
         db.clone(),
         PathBuf::new(),
         Vec::new(),
@@ -213,6 +220,9 @@ async fn main() -> Result<()> {
     let mut server = Router::new()
         .merge(IndexRouter::new(stream_manager.clone()))
         .merge(AxumAdminApi::new(admin_api_impl));
+    if let Some(gw) = node.gateway.clone() {
+        server = server.merge(zap_stream::http::GatewayRouter::new(gw));
+    }
 
     #[cfg(feature = "cloudflare")]
     {

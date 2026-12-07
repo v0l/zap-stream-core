@@ -2,11 +2,11 @@ use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use nostr_sdk::nips::nip01::Coordinate;
 use nostr_sdk::{
     Client, Event, EventBuilder, JsonUtil, Keys, Kind, Metadata, NostrSigner, Tag, Timestamp,
     ToBech32,
 };
-use nostr_sdk::nips::nip01::Coordinate;
 use nwc::prelude::{NostrWalletConnect, NostrWalletConnectUri, PayInvoiceRequest};
 use payments_rs::lightning::{AddInvoiceRequest, LightningNode};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,7 @@ use tracing::{error, info, warn};
 use url::Url;
 use uuid::Uuid;
 use zap_stream::nostr::N53Publisher;
-use zap_stream::payments::create_lightning;
+use zap_stream::payments::{PaymentBackends, TopupSource, create_backends};
 use zap_stream::plugin::TrackIdMatch;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_core::egress::{EgressSegment, EgressType};
@@ -56,7 +56,7 @@ pub struct ZapStreamOverseer {
     /// Database instance for accounts/streams
     db: ZapStreamDb,
     /// Generic node backend
-    lightning: Arc<dyn LightningNode + Send + Sync>,
+    backends: PaymentBackends,
     /// Nostr client for publishing events
     client: Client,
     /// NIP-53 publisher util
@@ -107,7 +107,12 @@ impl ZapStreamOverseer {
             );
         }
 
-        let payments = create_lightning(&settings.overseer.payments, db.clone()).await?;
+        let payments = create_backends(
+            &settings.overseer.payments,
+            settings.overseer.zaps.as_ref(),
+            db.clone(),
+        )
+        .await?;
         let keys = Keys::from_str(&settings.overseer.nsec)?;
         let client = nostr_sdk::ClientBuilder::new().signer(keys.clone()).build();
         for r in &settings.overseer.relays {
@@ -132,7 +137,7 @@ impl ZapStreamOverseer {
         let segment_length = settings.overseer.segment_length.unwrap_or(2.0);
         let mut overseer = Self {
             db,
-            lightning: payments,
+            backends: payments,
             n53: N53Publisher::new(stream_manager.clone(), client.clone()),
             n94: if settings.overseer.blossom.is_empty() {
                 None
@@ -195,8 +200,8 @@ impl ZapStreamOverseer {
         self.db.clone()
     }
 
-    pub fn lightning(&self) -> Arc<dyn LightningNode + Send + Sync> {
-        self.lightning.clone()
+    pub fn backends(&self) -> PaymentBackends {
+        self.backends.clone()
     }
 
     pub fn stream_manager(&self) -> StreamManager {
@@ -218,11 +223,7 @@ impl ZapStreamOverseer {
     /// This is the local, reliable half of [`Self::publish_stream_event`]: it never touches
     /// the relays, so it can be used to persist the event (e.g. in its ended state) to the DB
     /// independently of whether the subsequent relay publish succeeds.
-    pub async fn build_stream_event(
-        &self,
-        stream: &UserStream,
-        pubkey: &Vec<u8>,
-    ) -> Result<Event> {
+    pub async fn build_stream_event(&self, stream: &UserStream, pubkey: &Vec<u8>) -> Result<Event> {
         let mut extra_tags = vec![
             Tag::parse(["p", hex::encode(pubkey).as_str(), "", "host"])?,
             Tag::parse(["service", self.map_to_public_url("api/v1")?.as_str()])?,
@@ -395,10 +396,13 @@ impl ZapStreamOverseer {
         amount_msats: u64,
         nostr: Option<String>,
     ) -> Result<Payment> {
+        let node = match &self.backends.topups {
+            TopupSource::Gateway(gw) => return gw.topup_payment(pubkey, amount_msats).await,
+            TopupSource::Node(n) => n.clone(),
+        };
         let uid = self.db.upsert_user(pubkey).await?;
 
-        let response = self
-            .lightning
+        let response = node
             .add_invoice(AddInvoiceRequest {
                 amount: amount_msats,
                 memo: Some(format!("zap.stream topup for user {}", hex::encode(pubkey))),
@@ -939,7 +943,10 @@ impl Overseer for ZapStreamOverseer {
 
         // Best-effort publish of the end event; a failure here must not abort on_end.
         if let Err(e) = self.n53.publish(&event).await {
-            error!("Failed to publish stream end event for {}: {}", stream.id, e);
+            error!(
+                "Failed to publish stream end event for {}: {}",
+                stream.id, e
+            );
         } else {
             info!("Published stream event {}", event.id.to_hex());
         }

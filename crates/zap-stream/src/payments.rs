@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use zap_stream_db::ZapStreamDb;
 
+use crate::gateway::{GatewayConfig, GatewayService};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PaymentBackend {
@@ -40,10 +42,102 @@ pub enum PaymentBackend {
         webhook_secret: String,
     },
     #[serde(rename_all = "kebab-case")]
-    NWC { url: String },
+    NWC {
+        url: String,
+    },
     #[serde(rename_all = "kebab-case")]
     // Plain LUD-16 payment backend
-    LNURL { address: String },
+    LNURL {
+        address: String,
+    },
+    Gateway(GatewayConfig),
+}
+
+pub enum TopupSource {
+    Node(Arc<dyn LightningNode>),
+    Gateway(Arc<GatewayService>),
+}
+
+impl Clone for TopupSource {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Node(n) => Self::Node(n.clone()),
+            Self::Gateway(g) => Self::Gateway(g.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PaymentBackends {
+    pub topups: TopupSource,
+    pub zaps: Option<Arc<dyn LightningNode>>,
+    pub gateway: Option<Arc<GatewayService>>,
+}
+
+impl PaymentBackends {
+    pub fn settle_node(&self) -> Option<Arc<dyn LightningNode>> {
+        match &self.topups {
+            TopupSource::Node(n) => Some(n.clone()),
+            TopupSource::Gateway(_) => self.zaps.clone(),
+        }
+    }
+}
+
+pub const GATEWAY_WITHDRAW_REFUSED: &str =
+    "withdrawals are not available with the gateway payment backend";
+pub const ZAPS_UNAVAILABLE: &str = "zaps are not available on this server";
+
+pub fn validate_backends(payments: &PaymentBackend, zaps: Option<&PaymentBackend>) -> Result<()> {
+    match payments {
+        PaymentBackend::Gateway(cfg) => {
+            cfg.validate()?;
+            match zaps {
+                Some(PaymentBackend::Gateway(_)) => {
+                    bail!("zaps cannot use the gateway backend, use lnd or nwc")
+                }
+                Some(_) => {}
+                None => warn!(
+                    "payments is gateway and no `zaps` backend is configured: zaps are disabled. Add a `zaps` key with an lnd or nwc backend to serve them"
+                ),
+            }
+        }
+        _ => ensure!(
+            zaps.is_none(),
+            "`zaps` is only used when payments is gateway"
+        ),
+    }
+    Ok(())
+}
+
+pub async fn create_backends(
+    payments: &PaymentBackend,
+    zaps: Option<&PaymentBackend>,
+    db: ZapStreamDb,
+) -> Result<PaymentBackends> {
+    validate_backends(payments, zaps)?;
+    match payments {
+        PaymentBackend::Gateway(cfg) => {
+            info!("Using gateway payment backend: {}", cfg.url);
+            let gw = Arc::new(GatewayService::new(cfg, db.clone())?);
+            let zaps = match zaps {
+                Some(z) => Some(create_lightning(z, db).await?),
+                None => None,
+            };
+            Ok(PaymentBackends {
+                topups: TopupSource::Gateway(gw.clone()),
+                zaps,
+                gateway: Some(gw),
+            })
+        }
+        other => {
+            let node = create_lightning(other, db).await?;
+            Ok(PaymentBackends {
+                topups: TopupSource::Node(node.clone()),
+                zaps: Some(node),
+                gateway: None,
+            })
+        }
+    }
 }
 
 pub struct NWCNode {
@@ -302,6 +396,9 @@ pub async fn create_lightning(
             info!("Using LNURL payment backend: {}", address);
             Ok(Arc::new(LNURLNode::new(address.clone(), db.clone()).await?))
         }
+        PaymentBackend::Gateway(_) => {
+            bail!("the gateway backend is a collection service and cannot act as a lightning node")
+        }
     }
 }
 
@@ -395,7 +492,10 @@ impl PaymentHandler {
         let conn = NostrWalletConnect::new(uri);
 
         let payments = db.get_expired_unpaid_payments().await?;
-        info!("Reconciling {} expired unpaid payment(s)...", payments.len());
+        info!(
+            "Reconciling {} expired unpaid payment(s)...",
+            payments.len()
+        );
 
         let mut settled = 0usize;
         for payment in payments {
@@ -491,5 +591,72 @@ impl PaymentHandler {
         let id = client.send_event_builder(receipt).await?;
         info!("Sent zap receipt {}", id.val);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gateway() -> PaymentBackend {
+        PaymentBackend::Gateway(GatewayConfig {
+            url: "https://pay.example.com".into(),
+            api_key: crate::gateway::Secret::new("k"),
+            webhook_secret: crate::gateway::Secret::new("s"),
+            poll_after_secs: 120,
+            timeout_secs: 15,
+        })
+    }
+
+    fn nwc() -> PaymentBackend {
+        PaymentBackend::NWC { url: "x".into() }
+    }
+
+    #[test]
+    fn gateway_without_zaps_is_valid_but_disables_zaps() {
+        assert!(validate_backends(&gateway(), None).is_ok());
+    }
+
+    #[test]
+    fn gateway_with_a_node_for_zaps_is_valid() {
+        assert!(validate_backends(&gateway(), Some(&nwc())).is_ok());
+    }
+
+    #[test]
+    fn zaps_cannot_be_the_gateway() {
+        assert!(validate_backends(&gateway(), Some(&gateway())).is_err());
+    }
+
+    #[test]
+    fn zaps_section_needs_the_gateway_as_payments() {
+        assert!(validate_backends(&nwc(), Some(&nwc())).is_err());
+        assert!(validate_backends(&nwc(), None).is_ok());
+    }
+
+    #[test]
+    fn gateway_with_a_missing_key_is_refused_at_start() {
+        let cfg: GatewayConfig = serde_json::from_value(
+            serde_json::json!({"url": "https://a.b", "api-key": "", "webhook-secret": "s"}),
+        )
+        .unwrap();
+        assert!(validate_backends(&PaymentBackend::Gateway(cfg), None).is_err());
+    }
+
+    #[test]
+    fn payments_gateway_parses_from_the_config_shape() {
+        let b: PaymentBackend = serde_json::from_value(serde_json::json!({
+            "gateway": {"url": "https://a.b", "api-key": "k", "webhook-secret": "s"}
+        }))
+        .unwrap();
+        assert!(matches!(b, PaymentBackend::Gateway(_)));
+        assert!(!format!("{:?}", b).contains("\"k\""));
+    }
+
+    #[tokio::test]
+    async fn gateway_backend_is_not_a_lightning_node() {
+        let db = ZapStreamDb::from_pool(
+            sqlx::MySqlPool::connect_lazy("mysql://u:p@127.0.0.1/none").unwrap(),
+        );
+        assert!(create_lightning(&gateway(), db).await.is_err());
     }
 }

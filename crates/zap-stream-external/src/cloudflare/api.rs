@@ -25,7 +25,7 @@ use url::Url;
 use uuid::Uuid;
 use zap_stream::api_base::{ApiBase, is_planned};
 use zap_stream::nostr::N53Publisher;
-use zap_stream::payments::LightningNode;
+use zap_stream::payments::PaymentBackends;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
 use zap_stream_core::ingress::ConnectionInfo;
@@ -331,7 +331,7 @@ impl CfApiWrapper {
         token: CloudflareToken,
         db: ZapStreamDb,
         client: Client,
-        lightning: Arc<dyn LightningNode>,
+        lightning: PaymentBackends,
         stream_manager: StreamManager,
         public_url: String,
         endpoints_public_hostname: Option<String>,

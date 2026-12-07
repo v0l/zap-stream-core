@@ -36,7 +36,7 @@ impl Api {
             api_base: ApiBase::new(
                 overseer.database(),
                 overseer.nostr_client(),
-                overseer.lightning(),
+                overseer.backends(),
             ),
             overseer,
         }
@@ -300,6 +300,19 @@ impl ZapStreamApi for Api {
         zap: Option<String>,
     ) -> Result<TopupResponse> {
         self.api_base.topup(pubkey, amount_msats, zap).await
+    }
+
+    async fn zap_invoice(
+        &self,
+        pubkey: [u8; 32],
+        amount_msats: u64,
+        zap: Option<String>,
+    ) -> Result<TopupResponse> {
+        self.api_base.zap_invoice(pubkey, amount_msats, zap).await
+    }
+
+    fn zaps_enabled(&self) -> bool {
+        self.api_base.zaps_enabled()
     }
 
     async fn search_games(&self, q: String) -> Result<Vec<GameInfo>> {

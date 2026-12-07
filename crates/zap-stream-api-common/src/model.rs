@@ -42,9 +42,11 @@ pub struct PatchAccount {
     pub remove_nwc: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TopupResponse {
     pub pr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pay_url: Option<String>,
 }
 
 #[cfg(feature = "withdrawal")]

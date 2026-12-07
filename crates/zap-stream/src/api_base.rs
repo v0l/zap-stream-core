@@ -1,6 +1,7 @@
+use crate::payments::{PaymentBackends, TopupSource};
 use crate::user_history_to_api_model;
 use anyhow::Result;
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use chrono::{DateTime, Utc};
 use nostr_sdk::Client;
 use nostr_sdk::prelude::{EventDeletionRequest, NostrWalletConnectUri};
@@ -99,15 +100,15 @@ fn apply_stream_patch(stream: &mut UserStream, patch: PatchEvent) -> Result<bool
 pub struct ApiBase {
     db: ZapStreamDb,
     client: Client,
-    lightning: Arc<dyn LightningNode>,
+    backends: PaymentBackends,
 }
 
 impl ApiBase {
-    pub fn new(db: ZapStreamDb, client: Client, lightning: Arc<dyn LightningNode>) -> Self {
+    pub fn new(db: ZapStreamDb, client: Client, backends: PaymentBackends) -> Self {
         Self {
             db,
             client,
-            lightning,
+            backends,
         }
     }
 
@@ -354,10 +355,53 @@ impl ApiBase {
         amount_msats: u64,
         zap: Option<String>,
     ) -> Result<TopupResponse> {
+        if let TopupSource::Gateway(gw) = &self.backends.topups {
+            ensure!(zap.is_none(), "{}", crate::payments::ZAPS_UNAVAILABLE);
+            let t = gw.topup(&pubkey, amount_msats).await?;
+            return Ok(TopupResponse {
+                pr: t.invoice,
+                pay_url: Some(t.pay_url).filter(|u| !u.is_empty()),
+            });
+        }
+        let node = self.node_for(zap.is_some())?;
+        self.node_topup(node, pubkey, amount_msats, zap).await
+    }
+
+    pub async fn zap_invoice(
+        &self,
+        pubkey: [u8; 32],
+        amount_msats: u64,
+        zap: Option<String>,
+    ) -> Result<TopupResponse> {
+        let node = self
+            .backends
+            .zaps
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!(crate::payments::ZAPS_UNAVAILABLE))?;
+        self.node_topup(node, pubkey, amount_msats, zap).await
+    }
+
+    pub fn zaps_enabled(&self) -> bool {
+        self.backends.zaps.is_some()
+    }
+
+    fn node_for(&self, _zap: bool) -> Result<Arc<dyn LightningNode>> {
+        match &self.backends.topups {
+            TopupSource::Node(n) => Ok(n.clone()),
+            TopupSource::Gateway(_) => bail!(crate::payments::ZAPS_UNAVAILABLE),
+        }
+    }
+
+    async fn node_topup(
+        &self,
+        node: Arc<dyn LightningNode>,
+        pubkey: [u8; 32],
+        amount_msats: u64,
+        zap: Option<String>,
+    ) -> Result<TopupResponse> {
         let uid = self.db.upsert_user(&pubkey).await?;
 
-        let response = self
-            .lightning
+        let response = node
             .add_invoice(AddInvoiceRequest {
                 amount: amount_msats as _,
                 memo: Some(format!("zap.stream topup for user {}", hex::encode(pubkey))),
@@ -386,7 +430,7 @@ impl ApiBase {
             )
             .await?;
 
-        Ok(TopupResponse { pr })
+        Ok(TopupResponse { pr, pay_url: None })
     }
 }
 

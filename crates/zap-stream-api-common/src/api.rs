@@ -41,6 +41,17 @@ pub trait ZapStreamApi: Clone + Send + Sync {
         amount: u64,
         zap: Option<String>,
     ) -> Result<TopupResponse>;
+    async fn zap_invoice(
+        &self,
+        pubkey: [u8; 32],
+        amount: u64,
+        zap: Option<String>,
+    ) -> Result<TopupResponse> {
+        self.topup(pubkey, amount, zap).await
+    }
+    fn zaps_enabled(&self) -> bool {
+        true
+    }
     //async fn withdraw();
     async fn search_games(&self, q: String) -> Result<Vec<GameInfo>>;
     async fn get_game(&self, id: String) -> Result<GameInfo>;
