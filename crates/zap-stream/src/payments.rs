@@ -83,8 +83,6 @@ impl PaymentBackends {
     }
 }
 
-pub const GATEWAY_WITHDRAW_REFUSED: &str =
-    "withdrawals are not available with the gateway payment backend";
 pub const ZAPS_UNAVAILABLE: &str = "zaps are not available on this server";
 
 pub fn validate_backends(payments: &PaymentBackend, zaps: Option<&PaymentBackend>) -> Result<()> {
@@ -492,10 +490,7 @@ impl PaymentHandler {
         let conn = NostrWalletConnect::new(uri);
 
         let payments = db.get_expired_unpaid_payments().await?;
-        info!(
-            "Reconciling {} expired unpaid payment(s)...",
-            payments.len()
-        );
+        info!("Reconciling {} expired unpaid payment(s)...", payments.len());
 
         let mut settled = 0usize;
         for payment in payments {

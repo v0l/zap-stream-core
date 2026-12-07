@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub struct GatewayRouter;
 
 impl GatewayRouter {
-    pub fn new(service: Arc<GatewayService>) -> Router {
+    pub fn router(service: Arc<GatewayService>) -> Router {
         Router::new()
             .route(WEBHOOK_PATH, post(Self::webhook))
             .with_state(service)

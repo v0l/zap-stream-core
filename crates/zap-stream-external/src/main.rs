@@ -208,7 +208,8 @@ async fn main() -> Result<()> {
     let stream_manager = StreamManager::new("zap-stream-cf".to_string());
 
     // start http server
-    let admin_api_impl = ZapStreamAdminApiImpl::new(
+    let admin_api_impl =
+        ZapStreamAdminApiImpl::new(
         db.clone(),
         PathBuf::new(),
         Vec::new(),
@@ -221,7 +222,7 @@ async fn main() -> Result<()> {
         .merge(IndexRouter::new(stream_manager.clone()))
         .merge(AxumAdminApi::new(admin_api_impl));
     if let Some(gw) = node.gateway.clone() {
-        server = server.merge(zap_stream::http::GatewayRouter::new(gw));
+        server = server.merge(zap_stream::http::GatewayRouter::router(gw));
     }
 
     #[cfg(feature = "cloudflare")]

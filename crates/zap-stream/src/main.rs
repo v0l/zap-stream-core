@@ -241,7 +241,7 @@ async fn main() -> Result<()> {
         .merge(ThumbServer::new(settings.output_dir.clone()));
 
     if let Some(gw) = backends.gateway.clone() {
-        server = server.merge(zap_stream::http::GatewayRouter::new(gw));
+        server = server.merge(zap_stream::http::GatewayRouter::router(gw));
     }
 
     #[cfg(feature = "hls")]

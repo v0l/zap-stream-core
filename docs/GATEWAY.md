@@ -11,7 +11,7 @@ It is not a `LightningNode`. It cannot hand out arbitrary invoices, cancel them 
 | Top up through `GET /api/v1/topup` | Yes. Returns the same `pr` bolt11 as before, plus `pay_url` |
 | NWC auto top up (low balance) | Yes, it pays the bolt11 the gateway returned |
 | Zaps to a streamer (`/api/v1/zap/{pubkey}`) | No. Served by a separate `zaps:` backend (LND or NWC), refused when it is absent. See "Zaps" |
-| Withdrawals | No. Refused with a clear error unless a `withdraw` backend (LND or NWC) is configured |
+| Withdrawals | No. No working withdrawal route exists, see "Withdrawals" |
 | `--reconcile-payments` | Not needed. The poller covers it |
 | Sandbox check of description hash support | Recorded at the end of this file after step 4 |
 
@@ -132,7 +132,7 @@ Description hash support on the sandbox: see the last line of this file.
 
 ## Withdrawals
 
-The gateway collects money and has no Lightning node for zap-stream. The withdrawal code in this repository sits behind the `withdrawal` cargo feature, which is off by default, and no withdrawal route exists in a default build. With `payments: gateway` that code path is refused with `withdrawals are not available with the gateway payment backend` even when the feature is built.
+The gateway collects money and has no Lightning node for zap-stream, so it cannot pay a withdrawal. This repository has no working withdrawal route: `Api::withdraw` in `crates/zap-stream/src/api.rs` sits behind the `withdrawal` cargo feature and does not compile (it needs a `voltage_tonic_lnd` dependency and an `lnd` field that no longer exist). A future withdrawal implementation must refuse `payments: gateway` unless it has its own LND or NWC backend.
 
 ## Failure cases
 

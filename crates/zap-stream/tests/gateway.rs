@@ -76,14 +76,15 @@ async fn topup_creates_gateway_payment_and_row() {
     let t = e.svc.topup(&PUBKEY, SPEC_AMOUNT_MSATS).await.unwrap();
     assert!(t.invoice.starts_with("lnbc"));
     assert!(t.pay_url.starts_with("https://gw.test/pay/"));
-    let s = e.fake.0.lock().unwrap();
-    let body = &s.create_bodies[0];
-    assert_eq!(body["amount"], SPEC_AMOUNT_MSATS);
-    assert_eq!(body["currency"], "BTC");
-    assert_eq!(body["customer_ref"], hex::encode(PUBKEY));
-    assert_eq!(body["reference"], s.create_keys[0]);
-    assert_eq!(s.auth_headers[0], "Bearer pgw_test_key");
-    drop(s);
+    {
+        let s = e.fake.0.lock().unwrap();
+        let body = &s.create_bodies[0];
+        assert_eq!(body["amount"], SPEC_AMOUNT_MSATS);
+        assert_eq!(body["currency"], "BTC");
+        assert_eq!(body["customer_ref"], hex::encode(PUBKEY));
+        assert_eq!(body["reference"], s.create_keys[0]);
+        assert_eq!(s.auth_headers[0], "Bearer pgw_test_key");
+    }
     assert_eq!(e.db.count("payment").await, 1);
     assert_eq!(e.db.count("gateway_payment").await, 1);
     assert_eq!(e.db.balance(&PUBKEY).await, 0);
@@ -331,7 +332,7 @@ async fn poller_marks_expired_and_survives_a_gateway_error() {
 async fn webhook_route_answers_401_for_a_bad_signature_and_200_for_a_good_one() {
     let e = env().await;
     let gw = topup(&e).await;
-    let router = GatewayRouter::new(std::sync::Arc::new(e.svc.clone()));
+    let router = GatewayRouter::router(std::sync::Arc::new(e.svc.clone()));
     let body = event("evt_1", "payment.paid", &gw);
     let req = |sig: String| {
         Request::post("/api/v1/gateway/webhook")

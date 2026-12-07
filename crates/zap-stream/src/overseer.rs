@@ -2,13 +2,13 @@ use crate::settings::Settings;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use nostr_sdk::nips::nip01::Coordinate;
 use nostr_sdk::{
     Client, Event, EventBuilder, JsonUtil, Keys, Kind, Metadata, NostrSigner, Tag, Timestamp,
     ToBech32,
 };
+use nostr_sdk::nips::nip01::Coordinate;
 use nwc::prelude::{NostrWalletConnect, NostrWalletConnectUri, PayInvoiceRequest};
-use payments_rs::lightning::{AddInvoiceRequest, LightningNode};
+use payments_rs::lightning::AddInvoiceRequest;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -223,7 +223,11 @@ impl ZapStreamOverseer {
     /// This is the local, reliable half of [`Self::publish_stream_event`]: it never touches
     /// the relays, so it can be used to persist the event (e.g. in its ended state) to the DB
     /// independently of whether the subsequent relay publish succeeds.
-    pub async fn build_stream_event(&self, stream: &UserStream, pubkey: &Vec<u8>) -> Result<Event> {
+    pub async fn build_stream_event(
+        &self,
+        stream: &UserStream,
+        pubkey: &Vec<u8>,
+    ) -> Result<Event> {
         let mut extra_tags = vec![
             Tag::parse(["p", hex::encode(pubkey).as_str(), "", "host"])?,
             Tag::parse(["service", self.map_to_public_url("api/v1")?.as_str()])?,
@@ -943,10 +947,7 @@ impl Overseer for ZapStreamOverseer {
 
         // Best-effort publish of the end event; a failure here must not abort on_end.
         if let Err(e) = self.n53.publish(&event).await {
-            error!(
-                "Failed to publish stream end event for {}: {}",
-                stream.id, e
-            );
+            error!("Failed to publish stream end event for {}: {}", stream.id, e);
         } else {
             info!("Published stream event {}", event.id.to_hex());
         }
