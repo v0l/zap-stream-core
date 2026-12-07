@@ -161,9 +161,12 @@ GET /api/v1/topup?amount=<amount>
 
 ```json
 {
-  "pr": "string"
+  "pr": "string",
+  "pay_url": "string"
 }
 ```
+
+`pay_url` is present only when the server uses the payment gateway backend (see [GATEWAY.md](GATEWAY.md)). It is a hosted page where the invoice can be paid. With every other backend the response holds only `pr`, as before. Clients must ignore fields they do not know.
 
 **Description:** Generates a Lightning Network payment request for adding funds to the account balance. Returns a
 payment request (invoice) that can be paid to credit the account.

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Payment gateway backend: `payments: gateway` takes top ups through a hosted payment gateway, settles them by signed webhook at `/api/v1/gateway/webhook` with idempotent crediting, and reconciles lost webhooks with a poller. Zaps need a separate `zaps:` node backend. See docs/GATEWAY.md.
+- `GET /api/v1/topup` returns an extra `pay_url` field when the gateway backend is used.
+
 ## [0.1.1] - 2026-01-12
 
 ### What’s New

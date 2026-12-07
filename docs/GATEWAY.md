@@ -155,4 +155,21 @@ The gateway Rust client crate is not published and the gateway repository has no
 
 ## Tests
 
-The tests run against an in process fake gateway (axum) that serves the endpoints and can inject a 500, a timeout, a duplicate webhook, a bad signature, an old timestamp and an unknown payment id. The real gateway sandbox run and the failure drills are described below once done.
+The tests run against an in process fake gateway (axum) that serves the endpoints and can inject a 500, a timeout, a duplicate webhook, a bad signature, an old timestamp and an unknown payment id.
+
+## Sandbox run
+
+Run against the hosted regtest sandbox with a throwaway project, a key with `payments:read` and `payments:write`, a local zap-stream on a throwaway database and a customer regtest node paying the invoices:
+
+| Check | Result |
+| --- | --- |
+| Top up of 1000 sats | bolt11 and `pay_url` returned, row pending, balance 0 |
+| Paid from the regtest customer node | signed `payment.paid` webhook arrived through a tunnel, balance credited once (1000000 msats) |
+| Publish after the credit | accepted, stream row created, balance charged per minute |
+| Webhook redelivered by the gateway | acknowledged, still one event row, balance unchanged |
+| zap-stream killed, invoice paid, webhook endpoint unreachable | after restart the poller credited it once (event id `poll:...`) |
+| Payment expired and payment cancelled at the gateway | rows marked `expired` and `cancelled` by the poller, balance unchanged |
+| Gateway stopped during a top up | the user gets `gateway returned 503`, no payment row |
+| zap-stream restarted with a pending row, then paid | poller credited it once |
+
+A gateway lightning invoice has an empty description hash and `CreateAttempt` accepts only `method`, `option` and `save_method`, so the gateway cannot issue a zap invoice. Revisit if the gateway adds a description hash.
