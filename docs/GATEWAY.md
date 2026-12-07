@@ -10,9 +10,10 @@ It is not a `LightningNode`. It cannot hand out arbitrary invoices, cancel them 
 | --- | --- |
 | Top up through `GET /api/v1/topup` | Yes. Returns the same `pr` bolt11 as before, plus `pay_url` |
 | NWC auto top up (low balance) | Yes, it pays the bolt11 the gateway returned |
-| Zaps to a streamer (`/api/v1/zap/{pubkey}`) | Yes, as a gateway payment carrying the zap request. See "Zaps" |
+| Zaps to a streamer (`/api/v1/zap/{pubkey}`) | No. Served by a separate `zaps:` backend (LND or NWC), refused when it is absent. See "Zaps" |
 | Withdrawals | No. Refused with a clear error unless a `withdraw` backend (LND or NWC) is configured |
 | `--reconcile-payments` | Not needed. The poller covers it |
+| Sandbox check of description hash support | Recorded at the end of this file after step 4 |
 
 ## Config
 
@@ -33,6 +34,9 @@ payments:
 | `api-key` | yes | Project API key with scopes `payments:read` and `payments:write` |
 | `webhook-secret` | yes | Signing secret of the webhook endpoint that points at zap-stream |
 | `poll-after-secs` | no, default 120 | A pending top up older than this is asked about at the gateway |
+| `timeout-secs` | no, default 15 | Timeout of every gateway request |
+
+The project is fixed by the API key and only the lightning method is used, so there are no `project` or `methods` keys.
 
 The gateway sends events to `<public_url>/api/v1/gateway/webhook`. Create a webhook endpoint for the project with that URL in the gateway console (or the `webhook_url` of the tenant) and copy its signing secret into `webhook-secret`.
 
@@ -107,17 +111,34 @@ Every 30 seconds zap-stream selects gateway rows that are unpaid, not past `expi
 
 ## Zaps
 
-Zap invoices today are created with a memo and no description hash, and the receipt is built from the zap request stored on the payment row and the bolt11. The gateway can issue such an invoice: a lightning attempt returns `details.bolt11` and `details.payment_hash`. It cannot set a custom description hash, and it does not expose the preimage. So with the gateway a zap receipt has the bolt11 and no `preimage` tag (the tag is optional in the existing code). Settlement of a zap payment goes through the same webhook path and then sends the receipt. The sandbox run (step 4 of issue 2057) measures this and the result is recorded at the end of this file.
+NIP-57 requires a zap invoice to commit to the zap request in its description hash, and the gateway cannot set a description hash. An invoice from it is not a valid zap invoice and clients would reject the receipt. So zaps never go through the gateway.
+
+With `payments: gateway`, an optional `zaps:` section takes an LND or NWC backend (same shape as `payments`) and serves the LNURL pay endpoints and zap receipts exactly as before. Without `zaps:`, start up logs a warning naming the missing key, `/.well-known/lnurlp/{name}` answers with an error, and `/api/v1/zap/{pubkey}` answers `zaps are not available on this server`. Zaps are never served as plain invoices. `zaps:` is refused with any other `payments` backend, and refused as `gateway`.
+
+```yaml
+payments:
+  gateway:
+    url: "https://pay.example.com"
+    api-key: "pgw_..."
+    webhook-secret: "..."
+zaps:
+  lnd:
+    address: "https://localhost:10009"
+    cert: "/data/tls.cert"
+    macaroon: "/data/admin.macaroon"
+```
+
+Description hash support on the sandbox: see the last line of this file.
 
 ## Withdrawals
 
-The gateway collects money and has no Lightning node for zap-stream. Users who want to withdraw need a node. `withdraw:` takes the same shapes as `payments` (LND or NWC). With `payments: gateway` and no `withdraw`, the `withdraw` call fails with `withdrawals are not available with the gateway payment backend`. The withdrawal code path in this repository sits behind the `withdrawal` cargo feature and is not built by default, so this is a guard and not a behaviour change for the default build.
+The gateway collects money and has no Lightning node for zap-stream. The withdrawal code in this repository sits behind the `withdrawal` cargo feature, which is off by default, and no withdrawal route exists in a default build. With `payments: gateway` that code path is refused with `withdrawals are not available with the gateway payment backend` even when the feature is built.
 
 ## Failure cases
 
 | Case | What happens |
 | --- | --- |
-| Gateway down or 5xx during `topup` | The client retries 429 and 5xx twice with the same idempotency key. Then the user gets an error and no payment row exists |
+| Gateway down or 5xx during `topup` | Creating the payment is retried twice on 429, 5xx and timeouts with the same idempotency key (attempt creation is not retried). Then the user gets an error and no payment row exists |
 | Gateway times out during `topup` | Requests time out after 15 seconds, same as above. A retry by the user uses a new key, the abandoned gateway payment expires unpaid |
 | Attempt creation fails after the payment was created | The user gets an error, no row exists, the gateway payment expires unpaid |
 | Bad signature, old timestamp | `401`, no state change |
