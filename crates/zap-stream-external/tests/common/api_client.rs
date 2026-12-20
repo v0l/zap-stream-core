@@ -62,6 +62,28 @@ impl ApiClient {
         resp.json::<Value>().await.expect("invalid JSON response")
     }
 
+    /// POST /api/v1/account/forward to add a forward (multistream target).
+    pub async fn create_forward(&self, name: &str, target: &str) -> Value {
+        let url = format!("{}/account/forward", self.base_url);
+        let token = self.make_nip98_token(&url, "POST").await;
+        let body = serde_json::json!({ "name": name, "target": target });
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Nostr {}", token))
+            .json(&body)
+            .send()
+            .await
+            .expect("POST /account/forward failed");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "POST /account/forward returned {}",
+            resp.status()
+        );
+        resp.json::<Value>().await.expect("invalid JSON response")
+    }
+
     /// POST /api/v1/keys to create a custom stream key.
     pub async fn create_key(&self, title: &str, summary: &str, tags: &[&str]) -> Value {
         let url = format!("{}/keys", self.base_url);
