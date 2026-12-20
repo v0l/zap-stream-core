@@ -1,6 +1,6 @@
 use crate::cloudflare::{
-    CloudflareClient, CloudflareToken, LiveInput, LiveInputWebhookData, VideoAssetWebhook,
-    WebhookPayload, WebhookResult,
+    CloudflareClient, CloudflareToken, LiveInput, LiveInputOutput, LiveInputWebhookData,
+    VideoAssetWebhook, WebhookPayload, WebhookResult,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ use zap_stream::payments::LightningNode;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
 use zap_stream_core::ingress::ConnectionInfo;
-use zap_stream_db::{IngestEndpoint, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb};
+use zap_stream_db::{IngestEndpoint, StreamKeyType, User, UserStream, UserStreamForward, UserStreamState, ZapStreamDb};
 
 /// Sentinel error: no live streams found for a user during stream-end processing.
 /// Used for downcast-based matching instead of string comparison.
@@ -276,6 +276,61 @@ impl ViewerCountTracker {
 /// Cloudflare delivers webhooks at-least-once, so duplicates are expected.
 fn should_skip_duplicate_webhook(mapped_stream: Option<&UserStream>) -> bool {
     matches!(mapped_stream, Some(s) if s.state == UserStreamState::Live)
+}
+
+/// Split a forward target (`rtmp://host/app/key`) into the output url and stream key
+fn split_forward_target(target: &str) -> Result<(String, String)> {
+    let mut url: Url = target.parse()?;
+    let tmp_path = url.path().to_string();
+    let Some((path, key)) = tmp_path.rsplit_once("/") else {
+        bail!("Invalid stream url");
+    };
+    url.set_path(path);
+    Ok((url.to_string(), key.to_string()))
+}
+
+/// Output changes that make a live input carry exactly the user's enabled forwards
+#[derive(Debug, Default, PartialEq)]
+struct ForwardOutputPlan {
+    /// (url, stream key) of outputs to create
+    create: Vec<(String, String)>,
+    /// uids of outputs to delete
+    delete: Vec<String>,
+}
+
+fn plan_forward_outputs(
+    forwards: &[UserStreamForward],
+    outputs: &[LiveInputOutput],
+) -> ForwardOutputPlan {
+    let mut wanted: Vec<(String, String)> = forwards
+        .iter()
+        .filter(|f| !f.disabled)
+        .filter_map(|f| match split_forward_target(&f.target) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!("Skipping forward {}: {}", f.id, e);
+                None
+            }
+        })
+        .collect();
+    let mut plan = ForwardOutputPlan::default();
+    for output in outputs {
+        let matched = if output.enabled {
+            wanted
+                .iter()
+                .position(|(url, key)| *url == output.url && *key == output.stream_key)
+        } else {
+            None
+        };
+        match matched {
+            Some(i) => {
+                wanted.remove(i);
+            }
+            None => plan.delete.push(output.uid.clone()),
+        }
+    }
+    plan.create = wanted;
+    plan
 }
 
 #[derive(Clone)]
@@ -965,6 +1020,12 @@ impl CfApiWrapper {
             Ok(stream_event) => {
                 stream.event = Some(stream_event.as_json());
                 self.db.update_stream(&stream).await?;
+                if let Err(e) = self.sync_forward_outputs(user.id, &input.uid).await {
+                    warn!(
+                        "Failed to sync forwards for stream {} on input {}: {}",
+                        stream.id, input.uid, e
+                    );
+                }
             }
             Err(e) => {
                 warn!(
@@ -976,6 +1037,34 @@ impl CfApiWrapper {
                 self.db.update_stream(&stream).await?;
                 self.remove_input_mapping(&input.uid).await;
                 return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the input that just went live carry the user's enabled forwards,
+    /// as the core overseer adds a forwarder egress per forward at stream start
+    async fn sync_forward_outputs(&self, user_id: u64, input_uid: &str) -> Result<()> {
+        let forwards = self.db.get_user_forwards(user_id).await?;
+        let outputs = self.client.get_live_input_outputs(input_uid).await?;
+        if !outputs.success {
+            bail!("Failed to list outputs {:?}", outputs.errors.first());
+        }
+        let plan = plan_forward_outputs(&forwards, &outputs.result);
+        for output_uid in plan.delete {
+            if let Err(e) = self
+                .client
+                .delete_live_input_output(input_uid, &output_uid)
+                .await
+            {
+                warn!("Failed to delete output {} on input {}: {}", output_uid, input_uid, e);
+            }
+        }
+        for (url, key) in plan.create {
+            match self.client.create_live_input_output(input_uid, &url, &key).await {
+                Ok(r) if r.success => {}
+                Ok(r) => warn!("Failed to create output on input {}: {:?}", input_uid, r.errors.first()),
+                Err(e) => warn!("Failed to create output on input {}: {}", input_uid, e),
             }
         }
         Ok(())
@@ -1369,32 +1458,14 @@ impl ZapStreamApi for CfApiWrapper {
         req: ForwardRequest,
     ) -> Result<ForwardResponse> {
         let uid = self.db.upsert_user(&auth.pubkey).await?;
-        let user = self.db.get_user(uid).await?;
-
-        let input = self.get_user_live_input(&user).await?;
-
-        // take stream key off url
-        let mut url: Url = req.target.parse()?;
-        let tmp_path = url.path().to_string();
-        let Some((path, key)) = tmp_path.rsplit_once("/") else {
-            bail!("Invalid stream url");
-        };
-        url.set_path(path);
-
-        let external = self
-            .client
-            .create_live_input_output(&input.uid, url.as_str(), key)
+        // outputs need the stream key split off the url, reject targets without one
+        split_forward_target(&req.target)?;
+        // outputs are attached to whichever input goes live, see sync_forward_outputs
+        let fwd_id = self
+            .db
+            .create_forward(uid, &req.name, &req.target, None)
             .await?;
-        if external.success {
-            let fwd_id = self
-                .db
-                .create_forward(uid, &req.name, &req.target, Some(external.result.uid))
-                .await?;
-
-            Ok(ForwardResponse { id: fwd_id })
-        } else {
-            bail!("Failed to create forward entry {:?}", external.errors);
-        }
+        Ok(ForwardResponse { id: fwd_id })
     }
 
     async fn delete_forward(&self, auth: Nip98Auth, forward_id: u64) -> Result<()> {
@@ -1404,15 +1475,6 @@ impl ZapStreamApi for CfApiWrapper {
         };
         if fwd.user_id != uid {
             bail!("Forward not found");
-        }
-
-        // delete the forward if it exists on the external system
-        if let Some(external) = fwd.external_id {
-            let user = self.db.get_user(uid).await?;
-            let input = self.get_user_live_input(&user).await?;
-            self.client
-                .delete_live_input_output(&input.uid, &external)
-                .await?;
         }
         self.db.delete_forward(uid, forward_id).await?;
         Ok(())
@@ -1431,16 +1493,6 @@ impl ZapStreamApi for CfApiWrapper {
         if fwd.user_id != uid {
             bail!("Forward not found");
         }
-
-        // delete the forward if it exists on the external system
-        if let Some(external) = fwd.external_id {
-            let user = self.db.get_user(uid).await?;
-            let input = self.get_user_live_input(&user).await?;
-            self.client
-                .update_live_input_output(&input.uid, &external, !req.disabled)
-                .await?;
-        }
-
         self.db
             .update_forward_disabled(uid, id, req.disabled)
             .await?;
@@ -1620,6 +1672,7 @@ mod tests {
         build_alt_text, build_stream_key, get_download_url, resolve_client_url, resolve_tos_url,
         select_ingest_endpoint, should_skip_duplicate_webhook,
         billable_duration, cost_for_duration, slugify_title, ViewerCountTracker,
+        plan_forward_outputs, split_forward_target, ForwardOutputPlan,
     };
     use crate::cloudflare::{LiveInput, Playback, RtmpsEndpoint, SrtEndpoint, VideoAssetStatus, VideoAssetWebhook};
     use mockito::Server;
@@ -1630,6 +1683,8 @@ mod tests {
     use zap_stream_db::UserStreamKey;
     use zap_stream_db::UserStream;
     use zap_stream_db::UserStreamState;
+    use zap_stream_db::UserStreamForward;
+    use crate::cloudflare::LiveInputOutput;
 
     fn sample_ingests() -> Vec<IngestEndpoint> {
         vec![
@@ -2153,5 +2208,110 @@ mod tests {
             ..sample_stream()
         };
         assert!(!should_skip_duplicate_webhook(Some(&stream)));
+    }
+
+    fn forward(id: u64, target: &str, disabled: bool) -> UserStreamForward {
+        UserStreamForward {
+            id,
+            user_id: 1,
+            name: format!("fwd-{}", id),
+            target: target.to_string(),
+            disabled,
+            external_id: None,
+        }
+    }
+
+    fn output(uid: &str, url: &str, key: &str, enabled: bool) -> LiveInputOutput {
+        LiveInputOutput {
+            enabled,
+            stream_key: key.to_string(),
+            uid: uid.to_string(),
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn split_forward_target_separates_stream_key() {
+        let (url, key) = split_forward_target("rtmps://a.rtmps.youtube.com:443/live2/abcd-1234").unwrap();
+        assert_eq!(url, "rtmps://a.rtmps.youtube.com:443/live2");
+        assert_eq!(key, "abcd-1234");
+    }
+
+    #[test]
+    fn split_forward_target_rejects_missing_path() {
+        assert!(split_forward_target("rtmp://host").is_err());
+        assert!(split_forward_target("not a url").is_err());
+    }
+
+    #[test]
+    fn plan_creates_enabled_forwards_on_empty_input() {
+        let forwards = vec![
+            forward(1, "rtmp://yt.example/live2/key1", false),
+            forward(2, "rtmp://tw.example/app/key2", true),
+        ];
+        let plan = plan_forward_outputs(&forwards, &[]);
+        assert_eq!(
+            plan,
+            ForwardOutputPlan {
+                create: vec![("rtmp://yt.example/live2".to_string(), "key1".to_string())],
+                delete: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_keeps_matching_outputs_and_deletes_the_rest() {
+        let forwards = vec![
+            forward(1, "rtmp://yt.example/live2/key1", false),
+            forward(2, "rtmp://tw.example/app/key2", false),
+        ];
+        let outputs = vec![
+            output("o1", "rtmp://yt.example/live2", "key1", true),
+            output("o2", "rtmp://old.example/app", "gone", true),
+        ];
+        let plan = plan_forward_outputs(&forwards, &outputs);
+        assert_eq!(
+            plan,
+            ForwardOutputPlan {
+                create: vec![("rtmp://tw.example/app".to_string(), "key2".to_string())],
+                delete: vec!["o2".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_deletes_outputs_of_disabled_forwards() {
+        let forwards = vec![forward(1, "rtmp://yt.example/live2/key1", true)];
+        let outputs = vec![output("o1", "rtmp://yt.example/live2", "key1", true)];
+        let plan = plan_forward_outputs(&forwards, &outputs);
+        assert_eq!(plan.create, Vec::<(String, String)>::new());
+        assert_eq!(plan.delete, vec!["o1".to_string()]);
+    }
+
+    #[test]
+    fn plan_replaces_disabled_output_of_enabled_forward() {
+        let forwards = vec![forward(1, "rtmp://yt.example/live2/key1", false)];
+        let outputs = vec![output("o1", "rtmp://yt.example/live2", "key1", false)];
+        let plan = plan_forward_outputs(&forwards, &outputs);
+        assert_eq!(
+            plan,
+            ForwardOutputPlan {
+                create: vec![("rtmp://yt.example/live2".to_string(), "key1".to_string())],
+                delete: vec!["o1".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_is_a_no_op_when_input_is_in_sync() {
+        let forwards = vec![forward(1, "rtmp://yt.example/live2/key1", false)];
+        let outputs = vec![output("o1", "rtmp://yt.example/live2", "key1", true)];
+        assert_eq!(plan_forward_outputs(&forwards, &outputs), ForwardOutputPlan::default());
+    }
+
+    #[test]
+    fn plan_skips_forwards_with_invalid_targets() {
+        let forwards = vec![forward(1, "rtmp://host", false)];
+        assert_eq!(plan_forward_outputs(&forwards, &[]), ForwardOutputPlan::default());
     }
 }
