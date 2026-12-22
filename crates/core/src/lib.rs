@@ -9,9 +9,9 @@ use std::io::SeekFrom;
 pub mod egress;
 #[cfg(feature = "ffmpeg")]
 pub mod endpoint;
+pub mod forward_target;
 #[cfg(feature = "ffmpeg")]
 mod generator;
-pub mod forward_target;
 pub mod ingress;
 pub mod listen;
 pub mod metrics;

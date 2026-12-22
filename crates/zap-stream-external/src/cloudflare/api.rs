@@ -4,14 +4,14 @@ use crate::cloudflare::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{any};
-use axum::{Router};
+use axum::routing::any;
 use chrono::{DateTime, Utc};
-use nostr_sdk::{Client, Event, JsonUtil, Kind, PublicKey, Tag, ToBech32};
 use nostr_sdk::prelude::Coordinate;
+use nostr_sdk::{Client, Event, JsonUtil, Kind, PublicKey, Tag, ToBech32};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,9 +28,11 @@ use zap_stream::nostr::N53Publisher;
 use zap_stream::payments::PaymentBackends;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
-use zap_stream_core::ingress::ConnectionInfo;
 use zap_stream_core::forward_target::{redact_target, validate_target_resolved};
-use zap_stream_db::{IngestEndpoint, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb};
+use zap_stream_core::ingress::ConnectionInfo;
+use zap_stream_db::{
+    IngestEndpoint, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb,
+};
 
 /// Sentinel error: no live streams found for a user during stream-end processing.
 /// Used for downcast-based matching instead of string comparison.
@@ -72,7 +74,10 @@ fn select_ingest_endpoint<'a>(
     {
         return Ok(selected);
     }
-    let default = endpoints.iter().min_by_key(|endpoint| endpoint.cost).unwrap();
+    let default = endpoints
+        .iter()
+        .min_by_key(|endpoint| endpoint.cost)
+        .unwrap();
     Ok(default)
 }
 
@@ -157,7 +162,13 @@ fn slugify_title(title: &str) -> String {
     let slug: String = title
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let collapsed = slug
         .split('-')
@@ -368,7 +379,10 @@ impl CfApiWrapper {
 
     async fn register_input_mapping(&self, input_uid: &str, stream_id: &str) {
         let mut map = self.input_stream_map.write().await;
-        map.insert(input_uid.to_string(), (stream_id.to_string(), Instant::now()));
+        map.insert(
+            input_uid.to_string(),
+            (stream_id.to_string(), Instant::now()),
+        );
     }
 
     async fn remove_input_mapping(&self, input_uid: &str) {
@@ -378,10 +392,7 @@ impl CfApiWrapper {
 
     /// Identify the user and optional stream_key_id from a Cloudflare Live Input.
     /// Returns (User, None) for primary key streams, (User, Some(key_id)) for custom key streams.
-    async fn resolve_user_and_key(
-        &self,
-        input: &LiveInput,
-    ) -> Result<(User, Option<u64>)> {
+    async fn resolve_user_and_key(&self, input: &LiveInput) -> Result<(User, Option<u64>)> {
         // Path 1: user.external_id match -> primary key
         if let Some(user) = self.db.get_user_by_external_id(&input.uid).await? {
             return Ok((user, None));
@@ -487,10 +498,7 @@ impl CfApiWrapper {
         let has_recent_stream = prev_streams
             .last_ended
             .map(|e| {
-                Utc::now()
-                    .timestamp()
-                    .abs_diff(e.timestamp())
-                    < Self::RECONNECT_WINDOW_SECONDS
+                Utc::now().timestamp().abs_diff(e.timestamp()) < Self::RECONNECT_WINDOW_SECONDS
             })
             .unwrap_or(false);
 
@@ -504,7 +512,9 @@ impl CfApiWrapper {
 
             info!(
                 "Resuming previous stream {} for user {} (within {}s grace window)",
-                stream.id, user.id, Self::RECONNECT_WINDOW_SECONDS
+                stream.id,
+                user.id,
+                Self::RECONNECT_WINDOW_SECONDS
             );
             stream.state = UserStreamState::Live;
             stream.endpoint_id = Some(endpoint.id);
@@ -538,7 +548,8 @@ impl CfApiWrapper {
             ..Default::default()
         };
         self.db.insert_stream(&new_stream).await?;
-        self.register_input_mapping(&input.uid, &new_stream.id).await;
+        self.register_input_mapping(&input.uid, &new_stream.id)
+            .await;
 
         Ok(new_stream)
     }
@@ -861,7 +872,10 @@ impl CfApiWrapper {
                         match self.publish_stream_end(input).await {
                             Ok(()) => {}
                             Err(e) if e.downcast_ref::<NoLiveStreams>().is_some() => {
-                                info!("Disconnect webhook received but stream already ended (likely ended by poller): {}", e);
+                                info!(
+                                    "Disconnect webhook received but stream already ended (likely ended by poller): {}",
+                                    e
+                                );
                             }
                             Err(e) => return Err(e),
                         }
@@ -880,7 +894,11 @@ impl CfApiWrapper {
                     );
                     // Look up the stream that was produced by this CF Live Input.
                     // external_input_id is set at stream start, so this is a direct match.
-                    let Some(mut stream) = self.db.get_stream_by_external_input_id(&v.live_input).await? else {
+                    let Some(mut stream) = self
+                        .db
+                        .get_stream_by_external_input_id(&v.live_input)
+                        .await?
+                    else {
                         warn!(
                             "No stream found for input {}, skipping Video Asset update",
                             v.live_input
@@ -897,7 +915,10 @@ impl CfApiWrapper {
                                     let status = &resp.result.default.status;
                                     info!(
                                         "create_download for video {} (attempt {}/3): CF status={}, percentComplete={}",
-                                        v.uid, attempt, status, resp.result.default.percent_complete
+                                        v.uid,
+                                        attempt,
+                                        status,
+                                        resp.result.default.percent_complete
                                     );
                                     if status == "ready" || status == "inprogress" {
                                         info!("Enabled MP4 download for video {}: {}", v.uid, url);
@@ -930,7 +951,11 @@ impl CfApiWrapper {
                         && apply_video_asset_to_stream(&mut stream, &v)
                     {
                         let event = self
-                            .publish_stream_event_with_download(&stream, &user, download_url.as_deref())
+                            .publish_stream_event_with_download(
+                                &stream,
+                                &user,
+                                download_url.as_deref(),
+                            )
                             .await?;
                         stream.event = Some(event.as_json());
                         self.db.update_stream(&stream).await?;
@@ -965,7 +990,8 @@ impl CfApiWrapper {
         if should_skip_duplicate_webhook(mapped.as_ref()) {
             info!(
                 "Skipping duplicate live_input.connected webhook for input {}: stream {} is already Live",
-                input.uid, mapped.unwrap().id
+                input.uid,
+                mapped.unwrap().id
             );
             return Ok(());
         }
@@ -1124,15 +1150,17 @@ impl CfApiWrapper {
             extra_tags.push(Tag::parse(["download", url])?);
         }
         let alt_text = build_alt_text(&self.signer_pubkey, stream, &self.client_url)?;
-        let ev = self.n53.stream_to_event(stream, extra_tags, Some(alt_text)).await?;
+        let ev = self
+            .n53
+            .stream_to_event(stream, extra_tags, Some(alt_text))
+            .await?;
         self.n53.publish(&ev).await?;
         info!("Published stream event {}", ev.id.to_hex());
         Ok(ev)
     }
 
     pub async fn publish_stream_event(&self, stream: &UserStream, user: &User) -> Result<Event> {
-        self.publish_stream_event_full(stream, user, None)
-            .await
+        self.publish_stream_event_full(stream, user, None).await
     }
 
     async fn publish_stream_event_with_download(
@@ -1257,19 +1285,26 @@ impl CfApiWrapper {
         let webhook_url = url.to_string();
 
         // Step 1: Find or create an alerting webhook destination matching our URL
-        let destination_id = if let Ok(destinations) =
-            self.client.get_alerting_webhook_destinations().await
-        {
-            if let Some(dest) = destinations
-                .result
-                .iter()
-                .find(|d| d.url.as_deref() == Some(&webhook_url))
-            {
-                info!(
-                    "Notification destination already registered: {}",
-                    webhook_url
-                );
-                dest.id.clone()
+        let destination_id =
+            if let Ok(destinations) = self.client.get_alerting_webhook_destinations().await {
+                if let Some(dest) = destinations
+                    .result
+                    .iter()
+                    .find(|d| d.url.as_deref() == Some(&webhook_url))
+                {
+                    info!(
+                        "Notification destination already registered: {}",
+                        webhook_url
+                    );
+                    dest.id.clone()
+                } else {
+                    let dest = self
+                        .client
+                        .create_alerting_webhook_destination("ZS Core Webhook", &webhook_url)
+                        .await?;
+                    info!("Notification destination created: {}", webhook_url);
+                    dest.result.id
+                }
             } else {
                 let dest = self
                     .client
@@ -1277,15 +1312,7 @@ impl CfApiWrapper {
                     .await?;
                 info!("Notification destination created: {}", webhook_url);
                 dest.result.id
-            }
-        } else {
-            let dest = self
-                .client
-                .create_alerting_webhook_destination("ZS Core Webhook", &webhook_url)
-                .await?;
-            info!("Notification destination created: {}", webhook_url);
-            dest.result.id
-        };
+            };
 
         // Step 2: Find or create a notification policy for stream_live_notifications
         // If a policy exists, update it to use our destination (handles switching
@@ -1414,7 +1441,12 @@ impl ZapStreamApi for CfApiWrapper {
         if external.success {
             let fwd_id = self
                 .db
-                .create_forward(uid, &req.name, validated.as_str(), Some(external.result.uid))
+                .create_forward(
+                    uid,
+                    &req.name,
+                    validated.as_str(),
+                    Some(external.result.uid),
+                )
                 .await?;
 
             Ok(ForwardResponse { id: fwd_id })
@@ -1666,19 +1698,21 @@ fn build_alt_text(pubkey: &PublicKey, stream: &UserStream, client_url: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_custom_ingest_domain, apply_video_asset_to_stream, build_account_endpoints,
-        build_alt_text, build_stream_key, get_download_url, resolve_client_url, resolve_tos_url,
-        select_ingest_endpoint, should_skip_duplicate_webhook,
-        billable_duration, cost_for_duration, slugify_title, ViewerCountTracker,
+        ViewerCountTracker, apply_custom_ingest_domain, apply_video_asset_to_stream,
+        billable_duration, build_account_endpoints, build_alt_text, build_stream_key,
+        cost_for_duration, get_download_url, resolve_client_url, resolve_tos_url,
+        select_ingest_endpoint, should_skip_duplicate_webhook, slugify_title,
     };
-    use crate::cloudflare::{LiveInput, Playback, RtmpsEndpoint, SrtEndpoint, VideoAssetStatus, VideoAssetWebhook};
-    use mockito::Server;
-    use std::time::Duration;
-    use nostr_sdk::Keys;
+    use crate::cloudflare::{
+        LiveInput, Playback, RtmpsEndpoint, SrtEndpoint, VideoAssetStatus, VideoAssetWebhook,
+    };
     use chrono::Utc;
+    use mockito::Server;
+    use nostr_sdk::Keys;
+    use std::time::Duration;
     use zap_stream_db::IngestEndpoint;
-    use zap_stream_db::UserStreamKey;
     use zap_stream_db::UserStream;
+    use zap_stream_db::UserStreamKey;
     use zap_stream_db::UserStreamState;
 
     fn sample_ingests() -> Vec<IngestEndpoint> {
@@ -1687,9 +1721,7 @@ mod tests {
                 id: 1,
                 name: "Good".to_string(),
                 cost: 2500,
-                capabilities: Some(
-                    "variant:2160:20000000,variant:1440:12000000".to_string(),
-                ),
+                capabilities: Some("variant:2160:20000000,variant:1440:12000000".to_string()),
             },
             IngestEndpoint {
                 id: 2,
@@ -1865,10 +1897,7 @@ mod tests {
             resolve_tos_url(Some("https://tos.example")),
             "https://tos.example"
         );
-        assert_eq!(
-            resolve_tos_url(None),
-            "https://zap.stream/tos"
-        );
+        assert_eq!(resolve_tos_url(None), "https://zap.stream/tos");
     }
 
     #[test]
@@ -1881,17 +1910,18 @@ mod tests {
             resolve_client_url(Some("https://client.example/")),
             "https://client.example"
         );
-        assert_eq!(
-            resolve_client_url(None),
-            "https://zap.stream"
-        );
+        assert_eq!(resolve_client_url(None), "https://zap.stream");
     }
 
     #[test]
     fn build_alt_text_uses_configured_client_url() {
         let keys = Keys::generate();
-        let alt_text = build_alt_text(&keys.public_key(), &sample_stream(), "https://client.example")
-            .unwrap();
+        let alt_text = build_alt_text(
+            &keys.public_key(),
+            &sample_stream(),
+            "https://client.example",
+        )
+        .unwrap();
 
         assert!(alt_text.starts_with("Watch live on https://client.example/"));
     }
@@ -2014,8 +2044,10 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 600.0, // 10 minutes
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd".to_string(),
+                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8"
+                    .to_string(),
+                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd"
+                    .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2026,7 +2058,10 @@ mod tests {
         let url = get_download_url(&asset, None);
         assert_eq!(
             url,
-            Some("https://customer-test.cloudflarestream.com/video-uid-abc/downloads/default.mp4".to_string())
+            Some(
+                "https://customer-test.cloudflarestream.com/video-uid-abc/downloads/default.mp4"
+                    .to_string()
+            )
         );
     }
 
@@ -2037,8 +2072,10 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 600.0,
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd".to_string(),
+                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8"
+                    .to_string(),
+                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd"
+                    .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2060,8 +2097,12 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 14401.0, // just over 4 hours
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.mpd".to_string(),
+                hls:
+                    "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.m3u8"
+                        .to_string(),
+                dash:
+                    "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.mpd"
+                        .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2080,8 +2121,12 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 14400.0, // exactly 4 hours
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.mpd".to_string(),
+                hls:
+                    "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.m3u8"
+                        .to_string(),
+                dash:
+                    "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.mpd"
+                        .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {

@@ -399,12 +399,10 @@ impl ZapStreamDb {
     }
 
     pub async fn get_user_stream_key_by_id(&self, id: u64) -> Result<UserStreamKey> {
-        Ok(
-            sqlx::query_as("select * from user_stream_key where id = ?")
-                .bind(id)
-                .fetch_one(&self.db)
-                .await?,
-        )
+        Ok(sqlx::query_as("select * from user_stream_key where id = ?")
+            .bind(id)
+            .fetch_one(&self.db)
+            .await?)
     }
 
     /// Delete a stream key
@@ -745,9 +743,10 @@ impl ZapStreamDb {
 
     /// Get total stream costs across all users
     pub async fn get_total_stream_costs(&self) -> Result<u64> {
-        let row = sqlx::query("select CAST(coalesce(sum(cost), 0) AS SIGNED) as total from user_stream")
-            .fetch_one(&self.db)
-            .await?;
+        let row =
+            sqlx::query("select CAST(coalesce(sum(cost), 0) AS SIGNED) as total from user_stream")
+                .fetch_one(&self.db)
+                .await?;
         Ok(row.try_get::<i64, _>("total")? as u64)
     }
 
@@ -761,9 +760,10 @@ impl ZapStreamDb {
 
     /// Get total balance across all users
     pub async fn get_total_balance(&self) -> Result<i64> {
-        let row = sqlx::query("select CAST(coalesce(sum(balance), 0) AS SIGNED) as total from user")
-            .fetch_one(&self.db)
-            .await?;
+        let row =
+            sqlx::query("select CAST(coalesce(sum(balance), 0) AS SIGNED) as total from user")
+                .fetch_one(&self.db)
+                .await?;
         Ok(row.try_get::<i64, _>("total")?)
     }
 
@@ -1141,7 +1141,6 @@ impl ZapStreamDb {
         )
     }
 
-
     /// Get unified user history combining payments and completed streams with proper pagination
     pub async fn get_unified_user_history(
         &self,
@@ -1361,12 +1360,12 @@ impl ZapStreamDb {
 
     /// Get users with biggest balance offsets (balance discrepancies)
     /// Calculates the difference between current balance and expected balance based on transaction history
-    /// 
+    ///
     /// Expected balance calculation:
     /// - For all payment types: amount is added to balance when paid (includes negative amounts for withdrawals)
     /// - For Withdrawal payments (type 3): additionally, the fee is subtracted from balance
     /// - Stream costs are subtracted from balance
-    /// 
+    ///
     /// Balance offset = current_balance - expected_balance
     /// Positive offset = user has more balance than they should
     /// Negative offset = user has less balance than they should
