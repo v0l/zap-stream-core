@@ -1,4 +1,4 @@
-use crate::forward_target::{FFMPEG_PROTOCOL_WHITELIST, ForwardTarget};
+use crate::forward_target::{FFMPEG_PROTOCOL_WHITELIST, ForwardConnection, ForwardTarget};
 use anyhow::{Result, bail};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{AV_OPT_SEARCH_CHILDREN, av_opt_set};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
@@ -9,6 +9,7 @@ use ffmpeg_rs_raw::{AvPacketRef, Muxer};
 use std::collections::HashMap;
 use std::ptr;
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -94,6 +95,8 @@ pub unsafe fn apply_protocol_whitelist(ctx: *mut AVFormatContext) {
     }
 }
 
+pub const FORWARD_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+
 pub struct MuxerEgress {
     /// Internal muxer writing the output packets
     muxer: Muxer,
@@ -109,6 +112,8 @@ pub struct MuxerEgress {
     /// Backoff: don't hammer a failing endpoint
     last_failure: Option<Instant>,
     forward_target: Option<ForwardTarget>,
+    forward_connection: Option<ForwardConnection>,
+    runtime: Option<Handle>,
 }
 
 impl MuxerEgress {
@@ -119,7 +124,7 @@ impl MuxerEgress {
         options: Option<HashMap<String, String>>,
         critical: bool,
     ) -> Result<Self> {
-        Self::new_inner(name, muxer, group, options, None, critical, false)
+        Self::new_inner(name, muxer, group, options, critical, false)
     }
 
     /// Create an RTMP-forward egress that will automatically reconnect on write failure.
@@ -128,10 +133,13 @@ impl MuxerEgress {
         muxer: Muxer,
         group: &EncoderVariantGroup,
         target: ForwardTarget,
-        io_options: HashMap<String, String>,
+        connection: ForwardConnection,
+        runtime: Handle,
     ) -> Result<Self> {
-        let mut egress = Self::new_inner(name, muxer, group, None, Some(io_options), false, true)?;
+        let mut egress = Self::new_inner(name, muxer, group, None, false, true)?;
         egress.forward_target = Some(target);
+        egress.forward_connection = Some(connection);
+        egress.runtime = Some(runtime);
         Ok(egress)
     }
 
@@ -140,7 +148,6 @@ impl MuxerEgress {
         mut muxer: Muxer,
         group: &EncoderVariantGroup,
         options: Option<HashMap<String, String>>,
-        io_options: Option<HashMap<String, String>>,
         critical: bool,
         reconnectable: bool,
     ) -> Result<Self> {
@@ -163,7 +170,7 @@ impl MuxerEgress {
                     t.add_stream(g.variant.id(), stream)?;
                 }
             }
-            muxer.open_with_io_options(options, io_options)?;
+            muxer.open(options)?;
             muxer
         };
         Ok(Self {
@@ -174,6 +181,8 @@ impl MuxerEgress {
             reconnect,
             last_failure: None,
             forward_target: None,
+            forward_connection: None,
+            runtime: None,
         })
     }
 
@@ -188,15 +197,18 @@ impl MuxerEgress {
         unsafe {
             let _ = self.muxer.close();
 
-            let mut io_options = None;
+            self.forward_connection = None;
             if let Some(target) = self.forward_target.as_ref() {
-                match target.resolve() {
-                    Ok(pinned) => {
-                        if let Err(e) = self.muxer.set_url(Some(pinned.url)) {
+                let Some(runtime) = self.runtime.as_ref() else {
+                    return false;
+                };
+                match target.connect(runtime, FORWARD_RECONNECT_BACKOFF) {
+                    Ok(connection) => {
+                        if let Err(e) = self.muxer.set_url(Some(connection.url.clone())) {
                             warn!("RTMP reconnect: set url failed: {}", e);
                             return false;
                         }
-                        io_options = Some(pinned.io_options);
+                        self.forward_connection = Some(connection);
                     }
                     Err(e) => {
                         warn!(
@@ -234,7 +246,7 @@ impl MuxerEgress {
                 }
             }
 
-            if let Err(e) = self.muxer.open_with_io_options(None, io_options) {
+            if let Err(e) = self.muxer.open(None) {
                 warn!("RTMP reconnect: open failed: {}", e);
                 return false;
             }
@@ -255,7 +267,7 @@ impl Egress for MuxerEgress {
 
         // Skip packets during reconnect backoff (5 seconds)
         if let Some(t) = self.last_failure {
-            if t.elapsed() < Duration::from_secs(5) {
+            if t.elapsed() < FORWARD_RECONNECT_BACKOFF {
                 return Ok(EgressResult::None);
             }
             // Backoff expired — attempt reconnect

@@ -1,8 +1,13 @@
+use crate::forward_relay::{
+    TlsForwardRelay, TlsPin, client_config_with_roots, default_client_config,
+};
 use ip_network::IpNetwork;
-use std::collections::HashMap;
+use rustls::{ClientConfig, RootCertStore};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Handle;
 use url::{Host, Url};
 
 pub const MAX_TARGET_LEN: usize = 2048;
@@ -13,7 +18,7 @@ const RTMPS_DEFAULT_PORT: u16 = 443;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedTarget {
     pub url: String,
-    pub io_options: HashMap<String, String>,
+    pub tls: Option<TlsPin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +34,7 @@ pub enum ForwardTargetError {
     ForbiddenAddress(IpAddr),
     Unresolvable,
     ResolutionChanged,
+    Relay(String),
 }
 
 impl ForwardTargetError {
@@ -45,6 +51,7 @@ impl ForwardTargetError {
             Self::ForbiddenAddress(_) => "forbidden_address",
             Self::Unresolvable => "unresolvable",
             Self::ResolutionChanged => "resolution_changed",
+            Self::Relay(_) => "relay_unavailable",
         }
     }
 }
@@ -69,6 +76,7 @@ impl fmt::Display for ForwardTargetError {
                 write!(f, "forward target address {ip} is not a public address")
             }
             Self::Unresolvable => write!(f, "forward target host does not resolve"),
+            Self::Relay(cause) => write!(f, "forward relay could not start: {cause}"),
             Self::ResolutionChanged => {
                 write!(
                     f,
@@ -223,14 +231,16 @@ impl ForwardTarget {
             IpAddr::V6(v6) => pinned.set_ip_host(IpAddr::V6(v6)),
         };
         ok.map_err(|_| ForwardTargetError::Malformed)?;
-        let mut io_options = HashMap::new();
-        if self.is_tls() {
-            io_options.insert("tls_verify".to_string(), "1".to_string());
-            io_options.insert("verifyhost".to_string(), host);
-        }
         Ok(PinnedTarget {
             url: pinned.to_string(),
-            io_options,
+            tls: self.tls_pin(host, first),
+        })
+    }
+
+    fn tls_pin(&self, server_name: String, ip: IpAddr) -> Option<TlsPin> {
+        self.is_tls().then(|| TlsPin {
+            server_name,
+            addr: SocketAddr::new(ip, self.port()),
         })
     }
 
@@ -238,7 +248,7 @@ impl ForwardTarget {
         if is_public_address(ip) {
             Ok(PinnedTarget {
                 url: self.url.as_str().to_string(),
-                io_options: HashMap::new(),
+                tls: self.tls_pin(ip.to_string(), ip),
             })
         } else {
             Err(ForwardTargetError::ForbiddenAddress(ip))
@@ -247,6 +257,60 @@ impl ForwardTarget {
 
     pub fn resolve(&self) -> Result<PinnedTarget, ForwardTargetError> {
         self.resolve_with(system_resolver)
+    }
+
+    pub fn connect_with<F>(
+        &self,
+        resolver: F,
+        handle: &Handle,
+        config: Arc<ClientConfig>,
+        deadline: Duration,
+    ) -> Result<ForwardConnection, ForwardTargetError>
+    where
+        F: FnMut(&str, u16) -> std::io::Result<Vec<IpAddr>>,
+    {
+        let pinned = self.resolve_with(resolver)?;
+        let Some(pin) = pinned.tls else {
+            return Ok(ForwardConnection {
+                url: pinned.url,
+                relay: None,
+            });
+        };
+        let mut url = Url::parse(&pinned.url).map_err(|_| ForwardTargetError::Malformed)?;
+        let relay = TlsForwardRelay::start(handle, pin, config, deadline)
+            .map_err(|e| ForwardTargetError::Relay(e.to_string()))?;
+        url.set_scheme("rtmp")
+            .and_then(|_| url.set_ip_host(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .and_then(|_| url.set_port(Some(relay.port())))
+            .map_err(|_| ForwardTargetError::Malformed)?;
+        Ok(ForwardConnection {
+            url: url.to_string(),
+            relay: Some(relay),
+        })
+    }
+
+    pub fn connect(
+        &self,
+        handle: &Handle,
+        deadline: Duration,
+    ) -> Result<ForwardConnection, ForwardTargetError> {
+        let config = if self.is_tls() {
+            default_client_config().map_err(ForwardTargetError::Relay)?
+        } else {
+            Arc::new(client_config_with_roots(RootCertStore::empty()))
+        };
+        self.connect_with(system_resolver, handle, config, deadline)
+    }
+}
+
+pub struct ForwardConnection {
+    pub url: String,
+    relay: Option<TlsForwardRelay>,
+}
+
+impl ForwardConnection {
+    pub fn relay(&self) -> Option<&TlsForwardRelay> {
+        self.relay.as_ref()
     }
 }
 
@@ -381,19 +445,20 @@ mod tests {
     fn rtmps_never_reaches_a_rebound_address() {
         let t = ForwardTarget::parse("rtmps://a.example/x/key").unwrap();
         let mut calls = 0;
-        let pinned = t.resolve_with(|_, _| {
-            calls += 1;
-            Ok(vec![
-                if calls < 3 { "8.8.4.4" } else { "127.0.0.1" }
-                    .parse()
-                    .unwrap(),
-            ])
-        });
-        let pinned = pinned.unwrap();
-        assert!(
-            format!("{:?}", pinned).contains("rtmps://8.8.4.4/x/key"),
-            "{pinned:?}"
-        );
+        let pinned = t
+            .resolve_with(|_, _| {
+                calls += 1;
+                Ok(vec![
+                    if calls < 3 { "8.8.4.4" } else { "127.0.0.1" }
+                        .parse()
+                        .unwrap(),
+                ])
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        let pin = pinned.tls.unwrap();
+        assert_eq!(pin.addr, "8.8.4.4:443".parse().unwrap());
+        assert_eq!(pin.server_name, "a.example");
     }
 
     #[test]
@@ -406,27 +471,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pinned.url, "rtmp://8.8.4.4:1936/x/key");
-        assert!(pinned.io_options.is_empty());
+        assert!(pinned.tls.is_none());
         let t = ForwardTarget::parse("rtmps://a.example/x/key").unwrap();
         let pinned = t
             .resolve_with(|_, _| Ok(vec!["8.8.4.4".parse().unwrap()]))
             .unwrap();
         assert_eq!(pinned.url, "rtmps://8.8.4.4/x/key");
-        assert_eq!(pinned.io_options["verifyhost"], "a.example");
-        assert_eq!(pinned.io_options["tls_verify"], "1");
-        let mut calls = 0;
-        let pinned = t
-            .resolve_with(|_, _| {
-                calls += 1;
-                Ok(vec![
-                    if calls < 3 { "8.8.4.4" } else { "127.0.0.1" }
-                        .parse()
-                        .unwrap(),
-                ])
-            })
-            .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(pinned.url, "rtmps://8.8.4.4/x/key");
+        assert_eq!(pinned.tls.unwrap().server_name, "a.example");
     }
 
     #[test]

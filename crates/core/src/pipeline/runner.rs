@@ -914,7 +914,10 @@ impl PipelineRunner {
                             continue;
                         }
                     };
-                    let pinned = match target.resolve() {
+                    let connection = match target.connect(
+                        &self.handle,
+                        crate::egress::muxer_egress::FORWARD_RECONNECT_BACKOFF,
+                    ) {
                         Ok(d) => d,
                         Err(err) => {
                             warn!(
@@ -928,7 +931,7 @@ impl PipelineRunner {
                     };
                     let mut muxer = unsafe {
                         Muxer::builder()
-                            .with_output_path(pinned.url.as_str(), Some("flv"))?
+                            .with_output_path(connection.url.as_str(), Some("flv"))?
                             .with_custom_options(|ctx| {
                                 crate::egress::muxer_egress::apply_protocol_whitelist(ctx)
                             })
@@ -945,7 +948,8 @@ impl PipelineRunner {
                         muxer,
                         g,
                         target,
-                        pinned.io_options,
+                        connection,
+                        self.handle.clone(),
                     )?;
                     setup_egress.push(Box::new(fwd));
                 }
