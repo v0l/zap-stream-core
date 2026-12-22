@@ -1,6 +1,7 @@
 use ip_network::IpNetwork;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use url::{Host, Url};
 
 pub const MAX_TARGET_LEN: usize = 2048;
@@ -20,6 +21,7 @@ pub enum ForwardTargetError {
     LocalHostname,
     ForbiddenAddress(IpAddr),
     Unresolvable,
+    ResolutionChanged,
 }
 
 impl ForwardTargetError {
@@ -35,6 +37,7 @@ impl ForwardTargetError {
             Self::LocalHostname => "local_hostname",
             Self::ForbiddenAddress(_) => "forbidden_address",
             Self::Unresolvable => "unresolvable",
+            Self::ResolutionChanged => "resolution_changed",
         }
     }
 }
@@ -59,6 +62,12 @@ impl fmt::Display for ForwardTargetError {
                 write!(f, "forward target address {ip} is not a public address")
             }
             Self::Unresolvable => write!(f, "forward target host does not resolve"),
+            Self::ResolutionChanged => {
+                write!(
+                    f,
+                    "forward target host resolved to different addresses twice"
+                )
+            }
         }
     }
 }
@@ -184,9 +193,9 @@ impl ForwardTarget {
         })
     }
 
-    pub fn resolve_with<F>(&self, resolver: F) -> Result<String, ForwardTargetError>
+    pub fn resolve_with<F>(&self, mut resolver: F) -> Result<String, ForwardTargetError>
     where
-        F: FnOnce(&str, u16) -> std::io::Result<Vec<IpAddr>>,
+        F: FnMut(&str, u16) -> std::io::Result<Vec<IpAddr>>,
     {
         let host = match self.url.host() {
             Some(Host::Domain(d)) => d.to_string(),
@@ -202,6 +211,14 @@ impl ForwardTarget {
             return Err(ForwardTargetError::ForbiddenAddress(*bad));
         }
         if self.is_tls() {
+            let mut confirm =
+                resolver(&host, self.port()).map_err(|_| ForwardTargetError::Unresolvable)?;
+            let mut checked = addrs.clone();
+            confirm.sort();
+            checked.sort();
+            if confirm != checked {
+                return Err(ForwardTargetError::ResolutionChanged);
+            }
             return Ok(self.url.as_str().to_string());
         }
         let mut pinned = self.url.clone();
@@ -222,11 +239,7 @@ impl ForwardTarget {
     }
 
     pub fn resolve(&self) -> Result<String, ForwardTargetError> {
-        self.resolve_with(|host, port| {
-            (host, port)
-                .to_socket_addrs()
-                .map(|it| it.map(|s: SocketAddr| s.ip()).collect())
-        })
+        self.resolve_with(system_resolver)
     }
 }
 
@@ -242,9 +255,24 @@ pub fn validate_target(raw: &str) -> Result<ForwardTarget, ForwardTargetError> {
 }
 
 pub async fn validate_target_resolved(raw: &str) -> Result<ForwardTarget, ForwardTargetError> {
+    validate_target_with(raw, Arc::new(system_resolver)).await
+}
+
+pub type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<IpAddr>> + Send + Sync>;
+
+pub fn system_resolver(host: &str, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    (host, port)
+        .to_socket_addrs()
+        .map(|it| it.map(|s: SocketAddr| s.ip()).collect())
+}
+
+pub async fn validate_target_with(
+    raw: &str,
+    resolver: Resolver,
+) -> Result<ForwardTarget, ForwardTargetError> {
     let target = ForwardTarget::parse(raw)?;
     let probe = target.clone();
-    tokio::task::spawn_blocking(move || probe.resolve())
+    tokio::task::spawn_blocking(move || probe.resolve_with(|h, p| resolver(h, p)))
         .await
         .map_err(|_| ForwardTargetError::Unresolvable)??;
     Ok(target)
@@ -357,6 +385,18 @@ mod tests {
             .resolve_with(|_, _| Ok(vec!["8.8.4.4".parse().unwrap()]))
             .unwrap();
         assert_eq!(url, "rtmps://a.example/x/key");
+        let mut calls = 0;
+        let err = t
+            .resolve_with(|_, _| {
+                calls += 1;
+                Ok(vec![
+                    if calls == 1 { "8.8.4.4" } else { "8.8.8.8" }
+                        .parse()
+                        .unwrap(),
+                ])
+            })
+            .unwrap_err();
+        assert_eq!(err.reason(), "resolution_changed");
     }
 
     #[test]

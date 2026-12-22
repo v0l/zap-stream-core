@@ -15,6 +15,9 @@ use zap_stream_api_common::{
     CreateStreamKeyRequest, CreateStreamKeyResponse, HistoryEntry, HistoryResponse, Nip98Auth,
     PatchAccount, PatchEvent, StreamKey, TopupResponse,
 };
+use zap_stream_core::forward_target::{
+    Resolver, redact_target, system_resolver, validate_target_with,
+};
 use zap_stream_db::{UserStream, UserStreamState, ZapStreamDb};
 
 /// Convert a list of tags into a comma-separated CSV string.
@@ -101,6 +104,7 @@ pub struct ApiBase {
     db: ZapStreamDb,
     client: Client,
     backends: PaymentBackends,
+    forward_resolver: Resolver,
 }
 
 impl ApiBase {
@@ -109,7 +113,53 @@ impl ApiBase {
             db,
             client,
             backends,
+            forward_resolver: Arc::new(system_resolver),
         }
+    }
+
+    pub fn with_forward_resolver(mut self, resolver: Resolver) -> Self {
+        self.forward_resolver = resolver;
+        self
+    }
+
+    pub async fn create_forward(&self, pubkey: [u8; 32], name: &str, target: &str) -> Result<u64> {
+        let uid = self.db.upsert_user(&pubkey).await?;
+        let target = validate_target_with(target, self.forward_resolver.clone())
+            .await
+            .map_err(|e| {
+                warn!(
+                    "Rejected forward target {}: {}",
+                    redact_target(target),
+                    e.reason()
+                );
+                anyhow::anyhow!("Invalid forward target: {} ({})", e, e.reason())
+            })?;
+        self.db
+            .create_forward(uid, name, target.as_str(), None)
+            .await
+    }
+
+    pub async fn update_forward(
+        &self,
+        pubkey: [u8; 32],
+        forward_id: u64,
+        disabled: bool,
+    ) -> Result<()> {
+        let uid = self.db.upsert_user(&pubkey).await?;
+        if !disabled
+            && let Some(fwd) = self.db.get_user_forward(forward_id).await?
+            && fwd.user_id == uid
+        {
+            validate_target_with(&fwd.target, self.forward_resolver.clone())
+                .await
+                .map_err(|e| {
+                    warn!("Rejected enabling forward {}: {}", forward_id, e.reason());
+                    anyhow::anyhow!("Invalid forward target: {} ({})", e, e.reason())
+                })?;
+        }
+        self.db
+            .update_forward_disabled(uid, forward_id, disabled)
+            .await
     }
 
     pub async fn update_account(&self, auth: Nip98Auth, patch_account: PatchAccount) -> Result<()> {

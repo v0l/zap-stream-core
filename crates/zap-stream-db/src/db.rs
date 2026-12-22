@@ -288,6 +288,14 @@ impl ZapStreamDb {
         Ok(result.last_insert_id())
     }
 
+    pub async fn get_all_forwards(&self) -> Result<Vec<UserStreamForward>> {
+        Ok(
+            sqlx::query_as("select * from user_stream_forward order by id")
+                .fetch_all(&self.db)
+                .await?,
+        )
+    }
+
     /// Get a single user forward
     pub async fn get_user_forward(&self, id: u64) -> Result<Option<UserStreamForward>> {
         Ok(

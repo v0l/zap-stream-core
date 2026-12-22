@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, stdout};
 use std::ops::Sub;
 use std::path::PathBuf;
-use std::thread::JoinHandle;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "egress-hls")]
@@ -289,9 +289,7 @@ impl PipelineRunner {
                 self.last_video_pts = packet.pts.saturating_add(packet.duration);
             }
             self.frame_ctr += 1;
-        } else if Some(stream_index) == config.audio_src
-            && packet.pts != AV_NOPTS_VALUE
-        {
+        } else if Some(stream_index) == config.audio_src && packet.pts != AV_NOPTS_VALUE {
             self.last_audio_pts = packet.pts.saturating_add(packet.duration);
         }
 
@@ -740,7 +738,10 @@ impl PipelineRunner {
                 .iter()
                 .find(|f| f.index == input_idx)
                 .ok_or_else(|| {
-                    anyhow!("Variant references missing input stream index {}", input_idx)
+                    anyhow!(
+                        "Variant references missing input stream index {}",
+                        input_idx
+                    )
                 })?;
             self.decoder.setup_decoder(stream, None)?;
         }

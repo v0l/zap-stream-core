@@ -1,6 +1,6 @@
-use crate::forward_target::{ForwardTarget, FFMPEG_PROTOCOL_WHITELIST};
-use ffmpeg_rs_raw::ffmpeg_sys_the_third::{av_opt_set, AV_OPT_SEARCH_CHILDREN};
+use crate::forward_target::{FFMPEG_PROTOCOL_WHITELIST, ForwardTarget};
 use anyhow::{Result, bail};
+use ffmpeg_rs_raw::ffmpeg_sys_the_third::{AV_OPT_SEARCH_CHILDREN, av_opt_set};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
     AVFormatContext, AVStream, avcodec_parameters_copy, avformat_alloc_context,
     avformat_free_context, avformat_new_stream,
@@ -215,7 +215,10 @@ impl MuxerEgress {
             // re-add all streams in original order from the owned template snapshot
             let mut new_map = HashMap::new();
             for (var_id, template_idx) in &template.streams {
-                match self.muxer.add_copy_stream(template.get_stream(*template_idx)) {
+                match self
+                    .muxer
+                    .add_copy_stream(template.get_stream(*template_idx))
+                {
                     Ok(stream) => {
                         (*(*stream).codecpar).codec_tag = 0;
                         new_map.insert(*var_id, (*stream).index);

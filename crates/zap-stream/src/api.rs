@@ -6,7 +6,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
-use zap_stream_core::forward_target::{redact_target, validate_target_resolved};
 use zap_stream::api_base::ApiBase;
 use zap_stream_api_common::{
     AccountInfo, AccountTos, CreateStreamKeyRequest, CreateStreamKeyResponse, Endpoint,
@@ -230,14 +229,9 @@ impl ZapStreamApi for Api {
         auth: Nip98Auth,
         req: ForwardRequest,
     ) -> Result<ForwardResponse> {
-        let uid = self.db.upsert_user(&auth.pubkey).await?;
-        let target = validate_target_resolved(&req.target).await.map_err(|e| {
-            warn!("Rejected forward target {}: {}", redact_target(&req.target), e.reason());
-            anyhow::anyhow!("Invalid forward target: {} ({})", e, e.reason())
-        })?;
         let forward_id = self
-            .db
-            .create_forward(uid, &req.name, target.as_str(), None)
+            .api_base
+            .create_forward(auth.pubkey, &req.name, &req.target)
             .await?;
         Ok(ForwardResponse { id: forward_id })
     }
@@ -254,19 +248,8 @@ impl ZapStreamApi for Api {
         forward_id: u64,
         req: UpdateForwardRequest,
     ) -> Result<ForwardResponse> {
-        let uid = self.db.upsert_user(&auth.pubkey).await?;
-        if !req.disabled {
-            if let Some(fwd) = self.db.get_user_forward(forward_id).await? {
-                if fwd.user_id == uid {
-                    validate_target_resolved(&fwd.target).await.map_err(|e| {
-                        warn!("Rejected enabling forward {}: {}", forward_id, e.reason());
-                        anyhow::anyhow!("Invalid forward target: {} ({})", e, e.reason())
-                    })?;
-                }
-            }
-        }
-        self.db
-            .update_forward_disabled(uid, forward_id, req.disabled)
+        self.api_base
+            .update_forward(auth.pubkey, forward_id, req.disabled)
             .await?;
         Ok(ForwardResponse { id: forward_id })
     }

@@ -1390,7 +1390,11 @@ impl ZapStreamApi for CfApiWrapper {
         let user = self.db.get_user(uid).await?;
 
         let validated = validate_target_resolved(&req.target).await.map_err(|e| {
-            warn!("Rejected forward target {}: {}", redact_target(&req.target), e.reason());
+            warn!(
+                "Rejected forward target {}: {}",
+                redact_target(&req.target),
+                e.reason()
+            );
             anyhow!("Invalid forward target: {} ({})", e, e.reason())
         })?;
         let input = self.get_user_live_input(&user).await?;
