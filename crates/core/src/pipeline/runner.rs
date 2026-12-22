@@ -914,7 +914,7 @@ impl PipelineRunner {
                             continue;
                         }
                     };
-                    let dest = match target.resolve() {
+                    let pinned = match target.resolve() {
                         Ok(d) => d,
                         Err(err) => {
                             warn!(
@@ -928,7 +928,7 @@ impl PipelineRunner {
                     };
                     let mut muxer = unsafe {
                         Muxer::builder()
-                            .with_output_path(dest.as_str(), Some("flv"))?
+                            .with_output_path(pinned.url.as_str(), Some("flv"))?
                             .with_custom_options(|ctx| {
                                 crate::egress::muxer_egress::apply_protocol_whitelist(ctx)
                             })
@@ -940,7 +940,13 @@ impl PipelineRunner {
                             egress_type: &e.kind,
                         })?;
                     }
-                    let fwd = MuxerEgress::new_rtmp_forward("RTMP Forward", muxer, g, target)?;
+                    let fwd = MuxerEgress::new_rtmp_forward(
+                        "RTMP Forward",
+                        muxer,
+                        g,
+                        target,
+                        pinned.io_options,
+                    )?;
                     setup_egress.push(Box::new(fwd));
                 }
                 #[cfg(feature = "egress-moq")]

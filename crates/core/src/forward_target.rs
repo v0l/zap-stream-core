@@ -1,4 +1,5 @@
 use ip_network::IpNetwork;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -8,6 +9,12 @@ pub const MAX_TARGET_LEN: usize = 2048;
 pub const FFMPEG_PROTOCOL_WHITELIST: &str = "rtmp,rtmps,tcp,tls,crypto";
 const RTMP_DEFAULT_PORT: u16 = 1935;
 const RTMPS_DEFAULT_PORT: u16 = 443;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedTarget {
+    pub url: String,
+    pub io_options: HashMap<String, String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardTargetError {
@@ -193,7 +200,7 @@ impl ForwardTarget {
         })
     }
 
-    pub fn resolve_with<F>(&self, mut resolver: F) -> Result<String, ForwardTargetError>
+    pub fn resolve_with<F>(&self, mut resolver: F) -> Result<PinnedTarget, ForwardTargetError>
     where
         F: FnMut(&str, u16) -> std::io::Result<Vec<IpAddr>>,
     {
@@ -210,35 +217,35 @@ impl ForwardTarget {
         if let Some(bad) = addrs.iter().find(|a| !is_public_address(**a)) {
             return Err(ForwardTargetError::ForbiddenAddress(*bad));
         }
-        if self.is_tls() {
-            let mut confirm =
-                resolver(&host, self.port()).map_err(|_| ForwardTargetError::Unresolvable)?;
-            let mut checked = addrs.clone();
-            confirm.sort();
-            checked.sort();
-            if confirm != checked {
-                return Err(ForwardTargetError::ResolutionChanged);
-            }
-            return Ok(self.url.as_str().to_string());
-        }
         let mut pinned = self.url.clone();
         let ok = match first {
             IpAddr::V4(v4) => pinned.set_ip_host(IpAddr::V4(v4)),
             IpAddr::V6(v6) => pinned.set_ip_host(IpAddr::V6(v6)),
         };
         ok.map_err(|_| ForwardTargetError::Malformed)?;
-        Ok(pinned.to_string())
+        let mut io_options = HashMap::new();
+        if self.is_tls() {
+            io_options.insert("tls_verify".to_string(), "1".to_string());
+            io_options.insert("verifyhost".to_string(), host);
+        }
+        Ok(PinnedTarget {
+            url: pinned.to_string(),
+            io_options,
+        })
     }
 
-    fn guard_literal(&self, ip: IpAddr) -> Result<String, ForwardTargetError> {
+    fn guard_literal(&self, ip: IpAddr) -> Result<PinnedTarget, ForwardTargetError> {
         if is_public_address(ip) {
-            Ok(self.url.as_str().to_string())
+            Ok(PinnedTarget {
+                url: self.url.as_str().to_string(),
+                io_options: HashMap::new(),
+            })
         } else {
             Err(ForwardTargetError::ForbiddenAddress(ip))
         }
     }
 
-    pub fn resolve(&self) -> Result<String, ForwardTargetError> {
+    pub fn resolve(&self) -> Result<PinnedTarget, ForwardTargetError> {
         self.resolve_with(system_resolver)
     }
 }
@@ -373,30 +380,34 @@ mod tests {
     #[test]
     fn pins_plain_rtmp_to_checked_address() {
         let t = ForwardTarget::parse("rtmp://a.example:1936/x/key").unwrap();
-        let url = t
+        let pinned = t
             .resolve_with(|_, port| {
                 assert_eq!(port, 1936);
                 Ok(vec!["8.8.4.4".parse().unwrap()])
             })
             .unwrap();
-        assert_eq!(url, "rtmp://8.8.4.4:1936/x/key");
+        assert_eq!(pinned.url, "rtmp://8.8.4.4:1936/x/key");
+        assert!(pinned.io_options.is_empty());
         let t = ForwardTarget::parse("rtmps://a.example/x/key").unwrap();
-        let url = t
+        let pinned = t
             .resolve_with(|_, _| Ok(vec!["8.8.4.4".parse().unwrap()]))
             .unwrap();
-        assert_eq!(url, "rtmps://a.example/x/key");
+        assert_eq!(pinned.url, "rtmps://8.8.4.4/x/key");
+        assert_eq!(pinned.io_options["verifyhost"], "a.example");
+        assert_eq!(pinned.io_options["tls_verify"], "1");
         let mut calls = 0;
-        let err = t
+        let pinned = t
             .resolve_with(|_, _| {
                 calls += 1;
                 Ok(vec![
-                    if calls == 1 { "8.8.4.4" } else { "8.8.8.8" }
+                    if calls < 3 { "8.8.4.4" } else { "127.0.0.1" }
                         .parse()
                         .unwrap(),
                 ])
             })
-            .unwrap_err();
-        assert_eq!(err.reason(), "resolution_changed");
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(pinned.url, "rtmps://8.8.4.4/x/key");
     }
 
     #[test]

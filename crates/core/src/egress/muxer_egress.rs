@@ -119,7 +119,7 @@ impl MuxerEgress {
         options: Option<HashMap<String, String>>,
         critical: bool,
     ) -> Result<Self> {
-        Self::new_inner(name, muxer, group, options, critical, false)
+        Self::new_inner(name, muxer, group, options, None, critical, false)
     }
 
     /// Create an RTMP-forward egress that will automatically reconnect on write failure.
@@ -128,8 +128,9 @@ impl MuxerEgress {
         muxer: Muxer,
         group: &EncoderVariantGroup,
         target: ForwardTarget,
+        io_options: HashMap<String, String>,
     ) -> Result<Self> {
-        let mut egress = Self::new_inner(name, muxer, group, None, false, true)?;
+        let mut egress = Self::new_inner(name, muxer, group, None, Some(io_options), false, true)?;
         egress.forward_target = Some(target);
         Ok(egress)
     }
@@ -139,6 +140,7 @@ impl MuxerEgress {
         mut muxer: Muxer,
         group: &EncoderVariantGroup,
         options: Option<HashMap<String, String>>,
+        io_options: Option<HashMap<String, String>>,
         critical: bool,
         reconnectable: bool,
     ) -> Result<Self> {
@@ -161,7 +163,7 @@ impl MuxerEgress {
                     t.add_stream(g.variant.id(), stream)?;
                 }
             }
-            muxer.open(options)?;
+            muxer.open_with_io_options(options, io_options)?;
             muxer
         };
         Ok(Self {
@@ -186,13 +188,15 @@ impl MuxerEgress {
         unsafe {
             let _ = self.muxer.close();
 
+            let mut io_options = None;
             if let Some(target) = self.forward_target.as_ref() {
                 match target.resolve() {
-                    Ok(url) => {
-                        if let Err(e) = self.muxer.set_url(Some(url)) {
+                    Ok(pinned) => {
+                        if let Err(e) = self.muxer.set_url(Some(pinned.url)) {
                             warn!("RTMP reconnect: set url failed: {}", e);
                             return false;
                         }
+                        io_options = Some(pinned.io_options);
                     }
                     Err(e) => {
                         warn!(
@@ -230,7 +234,7 @@ impl MuxerEgress {
                 }
             }
 
-            if let Err(e) = self.muxer.open(None) {
+            if let Err(e) = self.muxer.open_with_io_options(None, io_options) {
                 warn!("RTMP reconnect: open failed: {}", e);
                 return false;
             }
