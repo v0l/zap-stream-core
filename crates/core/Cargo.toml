@@ -31,6 +31,7 @@ hex.workspace = true
 itertools.workspace = true
 sha2.workspace = true
 url.workspace = true
+ip_network = "0.4"
 chrono.workspace = true
 
 futures-util = "0.3"

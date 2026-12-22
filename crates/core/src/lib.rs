@@ -11,6 +11,7 @@ pub mod egress;
 pub mod endpoint;
 #[cfg(feature = "ffmpeg")]
 mod generator;
+pub mod forward_target;
 pub mod ingress;
 pub mod listen;
 pub mod metrics;

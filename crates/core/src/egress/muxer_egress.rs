@@ -1,3 +1,5 @@
+use crate::forward_target::{ForwardTarget, FFMPEG_PROTOCOL_WHITELIST};
+use ffmpeg_rs_raw::ffmpeg_sys_the_third::{av_opt_set, AV_OPT_SEARCH_CHILDREN};
 use anyhow::{Result, bail};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
     AVFormatContext, AVStream, avcodec_parameters_copy, avformat_alloc_context,
@@ -76,6 +78,22 @@ impl Drop for ReconnectTemplate {
 }
 
 /// Generic muxer egress which accepts a pre-build muxer instance
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn apply_protocol_whitelist(ctx: *mut AVFormatContext) {
+    unsafe {
+        let value = std::ffi::CString::new(FFMPEG_PROTOCOL_WHITELIST).expect("static whitelist");
+        let ret = av_opt_set(
+            ctx as *mut libc::c_void,
+            c"protocol_whitelist".as_ptr(),
+            value.as_ptr(),
+            AV_OPT_SEARCH_CHILDREN,
+        );
+        if ret < 0 {
+            warn!("Could not set protocol_whitelist: {}", ret);
+        }
+    }
+}
+
 pub struct MuxerEgress {
     /// Internal muxer writing the output packets
     muxer: Muxer,
@@ -90,6 +108,7 @@ pub struct MuxerEgress {
     reconnect: Option<ReconnectTemplate>,
     /// Backoff: don't hammer a failing endpoint
     last_failure: Option<Instant>,
+    forward_target: Option<ForwardTarget>,
 }
 
 impl MuxerEgress {
@@ -104,8 +123,15 @@ impl MuxerEgress {
     }
 
     /// Create an RTMP-forward egress that will automatically reconnect on write failure.
-    pub fn new_rtmp_forward(name: &str, muxer: Muxer, group: &EncoderVariantGroup) -> Result<Self> {
-        Self::new_inner(name, muxer, group, None, false, true)
+    pub fn new_rtmp_forward(
+        name: &str,
+        muxer: Muxer,
+        group: &EncoderVariantGroup,
+        target: ForwardTarget,
+    ) -> Result<Self> {
+        let mut egress = Self::new_inner(name, muxer, group, None, false, true)?;
+        egress.forward_target = Some(target);
+        Ok(egress)
     }
 
     fn new_inner(
@@ -145,6 +171,7 @@ impl MuxerEgress {
             critical,
             reconnect,
             last_failure: None,
+            forward_target: None,
         })
     }
 
@@ -158,6 +185,26 @@ impl MuxerEgress {
         // close the broken connection (ignore trailer-write errors)
         unsafe {
             let _ = self.muxer.close();
+
+            if let Some(target) = self.forward_target.as_ref() {
+                match target.resolve() {
+                    Ok(url) => {
+                        if let Err(e) = self.muxer.set_url(Some(url)) {
+                            warn!("RTMP reconnect: set url failed: {}", e);
+                            return false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "RTMP reconnect refused for {}: {} ({})",
+                            target.redacted(),
+                            e,
+                            e.reason()
+                        );
+                        return false;
+                    }
+                }
+            }
 
             // re-init the context with the same URL/format
             if let Err(e) = self.muxer.init() {

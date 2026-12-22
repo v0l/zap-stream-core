@@ -26,6 +26,7 @@ use zap_stream::payments::{PaymentBackends, TopupSource, create_backends};
 use zap_stream::plugin::TrackIdMatch;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_core::egress::{EgressSegment, EgressType};
+use zap_stream_core::forward_target::ForwardTarget;
 use zap_stream_core::endpoint::{
     EndpointConfigEngine, EndpointConfigurator, VariantType, parse_capabilities,
 };
@@ -618,6 +619,16 @@ impl Overseer for ZapStreamOverseer {
             if fwd.disabled {
                 continue;
             }
+            if let Err(e) = ForwardTarget::parse(&fwd.target) {
+                warn!(
+                    "Skipping forward {} for user {}: {} ({})",
+                    fwd.id,
+                    user.id,
+                    e,
+                    e.reason()
+                );
+                continue;
+            }
             let fwd_id = Uuid::new_v4();
             cfg.egress.push(EgressType::RTMPForwarder {
                 id: fwd_id,
@@ -1032,6 +1043,16 @@ impl EndpointConfigurator for ZapStreamOverseer {
 
         let forward_dest = self.db.get_user_forwards(key.user_id()).await?;
         for fwd in forward_dest.into_iter().filter(|f| !f.disabled) {
+            if let Err(e) = ForwardTarget::parse(&fwd.target) {
+                warn!(
+                    "Skipping forward {} for user {}: {} ({})",
+                    fwd.id,
+                    key.user_id(),
+                    e,
+                    e.reason()
+                );
+                continue;
+            }
             egress.push(EgressType::RTMPForwarder {
                 id: Uuid::new_v4(),
                 destination: fwd.target,

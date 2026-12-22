@@ -16,6 +16,7 @@ use crate::egress::{
     Egress, EgressType, EncoderOrSourceStream, EncoderVariant, EncoderVariantGroup,
 };
 use crate::endpoint::EndpointConfigurator;
+use crate::forward_target::{ForwardTarget, redact_target};
 use crate::ingress::{ConnectionInfo, IngressInfo, IngressStream};
 #[cfg(feature = "egress-hls")]
 use crate::mux::HlsMuxer;
@@ -900,10 +901,36 @@ impl PipelineRunner {
                         warn!("Could not configure RTMP forwarder, no variants configured");
                         continue;
                     };
+                    let target = match ForwardTarget::parse(destination) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            warn!(
+                                "Skipping RTMP forwarder {}: {} ({})",
+                                redact_target(destination),
+                                err,
+                                err.reason()
+                            );
+                            continue;
+                        }
+                    };
+                    let dest = match target.resolve() {
+                        Ok(d) => d,
+                        Err(err) => {
+                            warn!(
+                                "Skipping RTMP forwarder {}: {} ({})",
+                                target.redacted(),
+                                err,
+                                err.reason()
+                            );
+                            continue;
+                        }
+                    };
                     let mut muxer = unsafe {
-                        let dest = destination.to_owned();
                         Muxer::builder()
                             .with_output_path(dest.as_str(), Some("flv"))?
+                            .with_custom_options(|ctx| {
+                                crate::egress::muxer_egress::apply_protocol_whitelist(ctx)
+                            })
                             .build()?
                     };
                     for p in &cfg.plugins {
@@ -912,7 +939,7 @@ impl PipelineRunner {
                             egress_type: &e.kind,
                         })?;
                     }
-                    let fwd = MuxerEgress::new_rtmp_forward("RTMP Forward", muxer, g)?;
+                    let fwd = MuxerEgress::new_rtmp_forward("RTMP Forward", muxer, g, target)?;
                     setup_egress.push(Box::new(fwd));
                 }
                 #[cfg(feature = "egress-moq")]

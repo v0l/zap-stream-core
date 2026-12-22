@@ -29,6 +29,7 @@ use zap_stream::payments::PaymentBackends;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
 use zap_stream_core::ingress::ConnectionInfo;
+use zap_stream_core::forward_target::{redact_target, validate_target_resolved};
 use zap_stream_db::{IngestEndpoint, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb};
 
 /// Sentinel error: no live streams found for a user during stream-end processing.
@@ -1388,10 +1389,14 @@ impl ZapStreamApi for CfApiWrapper {
         let uid = self.db.upsert_user(&auth.pubkey).await?;
         let user = self.db.get_user(uid).await?;
 
+        let validated = validate_target_resolved(&req.target).await.map_err(|e| {
+            warn!("Rejected forward target {}: {}", redact_target(&req.target), e.reason());
+            anyhow!("Invalid forward target: {} ({})", e, e.reason())
+        })?;
         let input = self.get_user_live_input(&user).await?;
 
         // take stream key off url
-        let mut url: Url = req.target.parse()?;
+        let mut url: Url = validated.as_str().parse()?;
         let tmp_path = url.path().to_string();
         let Some((path, key)) = tmp_path.rsplit_once("/") else {
             bail!("Invalid stream url");
@@ -1405,7 +1410,7 @@ impl ZapStreamApi for CfApiWrapper {
         if external.success {
             let fwd_id = self
                 .db
-                .create_forward(uid, &req.name, &req.target, Some(external.result.uid))
+                .create_forward(uid, &req.name, validated.as_str(), Some(external.result.uid))
                 .await?;
 
             Ok(ForwardResponse { id: fwd_id })
@@ -1447,6 +1452,13 @@ impl ZapStreamApi for CfApiWrapper {
         };
         if fwd.user_id != uid {
             bail!("Forward not found");
+        }
+
+        if !req.disabled {
+            validate_target_resolved(&fwd.target).await.map_err(|e| {
+                warn!("Rejected enabling forward {}: {}", id, e.reason());
+                anyhow!("Invalid forward target: {} ({})", e, e.reason())
+            })?;
         }
 
         // delete the forward if it exists on the external system
