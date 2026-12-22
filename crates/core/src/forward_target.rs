@@ -378,6 +378,25 @@ mod tests {
     }
 
     #[test]
+    fn rtmps_never_reaches_a_rebound_address() {
+        let t = ForwardTarget::parse("rtmps://a.example/x/key").unwrap();
+        let mut calls = 0;
+        let pinned = t.resolve_with(|_, _| {
+            calls += 1;
+            Ok(vec![
+                if calls < 3 { "8.8.4.4" } else { "127.0.0.1" }
+                    .parse()
+                    .unwrap(),
+            ])
+        });
+        let pinned = pinned.unwrap();
+        assert!(
+            format!("{:?}", pinned).contains("rtmps://8.8.4.4/x/key"),
+            "{pinned:?}"
+        );
+    }
+
+    #[test]
     fn pins_plain_rtmp_to_checked_address() {
         let t = ForwardTarget::parse("rtmp://a.example:1936/x/key").unwrap();
         let pinned = t
