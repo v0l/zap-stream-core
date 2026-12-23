@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, SendError, SyncSender, TrySendError, sync_channel};
 use sysinfo::System;
-use tracing::{info, warn};
+use tracing::warn;
 
 pub(crate) trait QueueItem {
     fn droppable_bytes(&self) -> Option<u64>;
@@ -28,6 +28,7 @@ pub(crate) struct WorkSender<T> {
     free_memory: Box<dyn Fn() -> u64 + Send>,
     drop_when_behind: bool,
     dropped: Cell<u64>,
+    offered: Cell<usize>,
     depth: usize,
     label: String,
 }
@@ -52,6 +53,7 @@ pub(crate) fn work_queue<T: QueueItem>(
             free_memory: Box::new(free_memory),
             drop_when_behind,
             dropped: Cell::new(0),
+            offered: Cell::new(0),
             depth,
             label,
         },
@@ -66,14 +68,14 @@ impl<T: QueueItem> WorkSender<T> {
         let queued = self.queued_bytes.load(Ordering::SeqCst);
 
         if droppable.is_some() {
-            if queued == 0 {
+            if self.offered.get() == self.depth {
                 self.report_dropped();
-            } else {
-                let free = (self.free_memory)();
-                if queued.saturating_add(bytes) > free {
-                    self.drop_item(queued, free);
-                    return Ok(());
-                }
+                self.offered.set(0);
+            }
+            self.offered.set(self.offered.get() + 1);
+            if queued > 0 && queued.saturating_add(bytes) > (self.free_memory)() {
+                self.dropped.set(self.dropped.get() + 1);
+                return Ok(());
             }
         }
 
@@ -83,7 +85,7 @@ impl<T: QueueItem> WorkSender<T> {
                 Ok(()) => Ok(()),
                 Err(TrySendError::Full(_)) => {
                     self.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
-                    self.drop_item(queued, (self.free_memory)());
+                    self.dropped.set(self.dropped.get() + 1);
                     return Ok(());
                 }
                 Err(TrySendError::Disconnected(item)) => Err(SendError(item)),
@@ -96,23 +98,20 @@ impl<T: QueueItem> WorkSender<T> {
         }
         sent
     }
-
-    fn drop_item(&self, queued: u64, free: u64) {
-        if self.dropped.get() == 0 {
-            warn!(
-                "{}: worker is behind, dropping video frames (queued {} bytes, host free {} bytes, depth {} frames)",
-                self.label, queued, free, self.depth
-            );
-        }
-        self.dropped.set(self.dropped.get() + 1);
-    }
 }
 
 impl<T> WorkSender<T> {
     fn report_dropped(&self) {
         let dropped = self.dropped.replace(0);
         if dropped > 0 {
-            info!("{}: dropped {} video frames", self.label, dropped);
+            warn!(
+                "{}: worker is behind, dropped {} video frames (queued {} bytes, host free {} bytes, depth {} frames)",
+                self.label,
+                dropped,
+                self.queued_bytes.load(Ordering::SeqCst),
+                (self.free_memory)(),
+                self.depth
+            );
         }
     }
 }
@@ -240,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_are_logged_once_then_counted() {
+    fn drops_are_summarised_once_per_queue_depth() {
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -254,8 +253,12 @@ mod tests {
             }
         });
         let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(text.matches("var a: worker is behind").count(), 1, "{text}");
-        assert!(text.contains("var a: dropped 5 video frames"), "{text}");
+        let counts: Vec<_> = text
+            .lines()
+            .filter_map(|l| l.split_once("var a: worker is behind, dropped "))
+            .map(|(_, rest)| rest.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(counts, ["2", "2", "1"], "{text}");
     }
 
     #[test]
