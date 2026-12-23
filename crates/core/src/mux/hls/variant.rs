@@ -854,9 +854,13 @@ impl HlsVariant {
         }
     }
 
+    pub(crate) fn has_full_segment(segments: &[HlsSegment]) -> bool {
+        segments.iter().any(|s| matches!(s, HlsSegment::Full(_)))
+    }
+
     fn write_playlist(&mut self) -> Result<()> {
-        if self.segments.is_empty() {
-            return Ok(()); // Don't write empty playlists
+        if !Self::has_full_segment(&self.segments) {
+            return Ok(());
         }
 
         let mut pl = m3u8_rs::MediaPlaylist::default();
@@ -1049,9 +1053,29 @@ impl HlsVariant {
         })
     }
 
+    pub fn peak_bandwidth(nominal_bitrate: u64) -> u64 {
+        nominal_bitrate + nominal_bitrate / 5
+    }
+
     /// Build the EXT-X-STREAM-INF entry for this variant.
     /// Returns `None` for audio-only renditions (they are emitted as EXT-X-MEDIA instead).
-    pub fn to_playlist_variant(&self) -> Option<m3u8_rs::VariantStream> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn audio_group(&self) -> Option<&str> {
+        self.audio_group.as_deref()
+    }
+
+    pub fn nominal_bitrate(&self) -> u64 {
+        unsafe {
+            let pes = self.video_stream().unwrap_or(self.streams.first().unwrap());
+            let av_stream = *(*self.mux.context()).streams.add(pes.index());
+            (*(*av_stream).codecpar).bit_rate as u64
+        }
+    }
+
+    pub fn to_playlist_variant(&self, audio_bitrate: u64) -> Option<m3u8_rs::VariantStream> {
         if self.is_audio_only() {
             return None;
         }
@@ -1060,6 +1084,7 @@ impl HlsVariant {
             let av_stream = *(*self.mux.context()).streams.add(pes.index());
             let codec_par = (*av_stream).codecpar;
             let bitrate = (*codec_par).bit_rate as u64;
+            let combined = if bitrate == 0 { 0 } else { bitrate + audio_bitrate };
             let fps = av_q2d((*codec_par).framerate);
             Some(m3u8_rs::VariantStream {
                 is_i_frame: false,
@@ -1073,9 +1098,9 @@ impl HlsVariant {
                         * (*codec_par).height as u64
                         * av_get_bits_per_pixel(pix_desc) as u64
                 } else {
-                    bitrate
+                    Self::peak_bandwidth(combined)
                 },
-                average_bandwidth: None,
+                average_bandwidth: if bitrate == 0 { None } else { Some(combined) },
                 codecs: self.to_codec_attr(),
                 resolution: Some(m3u8_rs::Resolution {
                     width: (*codec_par).width as _,
@@ -1104,6 +1129,12 @@ impl HlsVariant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_bandwidth_adds_twenty_percent_headroom() {
+        assert_eq!(HlsVariant::peak_bandwidth(8_000_000), 9_600_000);
+        assert_eq!(HlsVariant::peak_bandwidth(0), 0);
+    }
 
     /// Regression: parts were closed only once their duration reached
     /// PART-TARGET, making every part exceed the advertised target (LL-HLS
@@ -1164,6 +1195,13 @@ mod tests {
             independent: false,
             byte_range: Some((100, Some(0))),
         })
+    }
+
+    #[test]
+    fn playlist_not_published_until_first_full_segment() {
+        assert!(!HlsVariant::has_full_segment(&[]));
+        assert!(!HlsVariant::has_full_segment(&[partial(1)]));
+        assert!(HlsVariant::has_full_segment(&[full(1), partial(2)]));
     }
 
     fn full(index: u64) -> HlsSegment {

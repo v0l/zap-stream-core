@@ -70,12 +70,18 @@ async fn e2e_forward_from_custom_and_primary_keys() {
         )
     };
 
-    let streamer_nsec = Keys::generate().secret_key().to_bech32().expect("bech32 nsec");
+    let streamer_nsec = Keys::generate()
+        .secret_key()
+        .to_bech32()
+        .expect("bech32 nsec");
     let streamer = ApiClient::new(&streamer_nsec, &config.api_base_url()).await;
     db.ensure_user_exists(&streamer.pubkey_hex()).await;
     let (rtmp_url, primary_key) = rtmps_of(&streamer.get_account().await);
 
-    let sink_nsec = Keys::generate().secret_key().to_bech32().expect("bech32 nsec");
+    let sink_nsec = Keys::generate()
+        .secret_key()
+        .to_bech32()
+        .expect("bech32 nsec");
     let sink = ApiClient::new(&sink_nsec, &config.api_base_url()).await;
     db.ensure_user_exists(&sink.pubkey_hex()).await;
     let (sink_url, sink_key) = rtmps_of(&sink.get_account().await);

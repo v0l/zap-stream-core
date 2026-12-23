@@ -36,7 +36,7 @@ impl Api {
             api_base: ApiBase::new(
                 overseer.database(),
                 overseer.nostr_client(),
-                overseer.lightning(),
+                overseer.backends(),
             ),
             overseer,
         }
@@ -209,8 +209,8 @@ impl ZapStreamApi for Api {
     }
 
     async fn update_event(&self, auth: Nip98Auth, patch: PatchEvent) -> Result<()> {
-        self.api_base.update_event(auth, patch.clone()).await?;
-        if let Some(id) = patch.id
+        if self.api_base.update_event(auth, patch.clone()).await?
+            && let Some(id) = patch.id
             && let Ok(uuid) = id.parse()
         {
             if let Err(e) = self.overseer.on_update(&uuid).await {
@@ -229,10 +229,9 @@ impl ZapStreamApi for Api {
         auth: Nip98Auth,
         req: ForwardRequest,
     ) -> Result<ForwardResponse> {
-        let uid = self.db.upsert_user(&auth.pubkey).await?;
         let forward_id = self
-            .db
-            .create_forward(uid, &req.name, &req.target, None)
+            .api_base
+            .create_forward(auth.pubkey, &req.name, &req.target)
             .await?;
         Ok(ForwardResponse { id: forward_id })
     }
@@ -249,9 +248,8 @@ impl ZapStreamApi for Api {
         forward_id: u64,
         req: UpdateForwardRequest,
     ) -> Result<ForwardResponse> {
-        let uid = self.db.upsert_user(&auth.pubkey).await?;
-        self.db
-            .update_forward_disabled(uid, forward_id, req.disabled)
+        self.api_base
+            .update_forward(auth.pubkey, forward_id, req.disabled)
             .await?;
         Ok(ForwardResponse { id: forward_id })
     }
@@ -276,7 +274,17 @@ impl ZapStreamApi for Api {
         auth: Nip98Auth,
         req: CreateStreamKeyRequest,
     ) -> Result<CreateStreamKeyResponse> {
-        self.api_base.create_stream_key(auth, req).await
+        let (mut rsp, announce) = self.api_base.create_stream_key(auth, req).await?;
+        if let Some(stream_id) = announce {
+            match self.overseer.on_update(&stream_id).await {
+                Ok(()) => rsp.event = self.db.get_stream(&stream_id).await?.event,
+                Err(e) => warn!(
+                    "Failed to publish nostr event for stream {}: {}",
+                    stream_id, e
+                ),
+            }
+        }
+        Ok(rsp)
     }
 
     async fn delete_stream_key(&self, _auth: Nip98Auth, _key_id: u64) -> Result<()> {
@@ -290,6 +298,19 @@ impl ZapStreamApi for Api {
         zap: Option<String>,
     ) -> Result<TopupResponse> {
         self.api_base.topup(pubkey, amount_msats, zap).await
+    }
+
+    async fn zap_invoice(
+        &self,
+        pubkey: [u8; 32],
+        amount_msats: u64,
+        zap: Option<String>,
+    ) -> Result<TopupResponse> {
+        self.api_base.zap_invoice(pubkey, amount_msats, zap).await
+    }
+
+    fn zaps_enabled(&self) -> bool {
+        self.api_base.zaps_enabled()
     }
 
     async fn search_games(&self, q: String) -> Result<Vec<GameInfo>> {

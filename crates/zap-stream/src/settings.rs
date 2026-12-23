@@ -54,6 +54,8 @@ pub struct OverseerConfig {
     pub database: String,
     /// Backend payment target
     pub payments: PaymentBackend,
+    #[serde(default)]
+    pub zaps: Option<PaymentBackend>,
     /// Relays to publish events to
     pub relays: Vec<String>,
     /// Nsec to sign nostr events

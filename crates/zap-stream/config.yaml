@@ -37,6 +37,11 @@ overseer:
     #  webhook_secret: "abc123"
     #nwc:
     #  url: "nostr+walletconnect://f4f933dbf21bc80ab223ed593f681c9dc20feaac1c9b9e5596614d8882be5ba8?relay=ws://localhost:7766&secret=4341e0e3d983d739aba8f529935112f7535c36c7cb36fe1bece375e780483459"
+    #gateway:
+    #  url: "https://pay.example.com"
+    #  api-key: "pgw_..."
+    #  webhook-secret: "..."
+    #  poll-after-secs: 120
     lnd:
       address: "https://127.0.0.1:10001"
       cert: "/home/kieran/.polar/networks/1/volumes/lnd/alice/tls.cert"

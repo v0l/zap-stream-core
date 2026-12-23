@@ -157,6 +157,22 @@ pub enum PaymentType {
     AdmissionFee = 4,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayOutcome {
+    Paid,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayApplied {
+    Credited,
+    Marked,
+    NoChange,
+    DuplicateEvent,
+    UnknownPayment,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamKeyType {
     Primary(u64),

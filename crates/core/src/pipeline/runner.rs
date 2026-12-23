@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, stdout};
 use std::ops::Sub;
 use std::path::PathBuf;
-use std::thread::JoinHandle;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "egress-hls")]
@@ -16,6 +16,7 @@ use crate::egress::{
     Egress, EgressType, EncoderOrSourceStream, EncoderVariant, EncoderVariantGroup,
 };
 use crate::endpoint::EndpointConfigurator;
+use crate::forward_target::{ForwardTarget, redact_target};
 use crate::ingress::{ConnectionInfo, IngressInfo, IngressStream};
 #[cfg(feature = "egress-hls")]
 use crate::mux::HlsMuxer;
@@ -288,9 +289,7 @@ impl PipelineRunner {
                 self.last_video_pts = packet.pts.saturating_add(packet.duration);
             }
             self.frame_ctr += 1;
-        } else if Some(stream_index) == config.audio_src
-            && packet.pts != AV_NOPTS_VALUE
-        {
+        } else if Some(stream_index) == config.audio_src && packet.pts != AV_NOPTS_VALUE {
             self.last_audio_pts = packet.pts.saturating_add(packet.duration);
         }
 
@@ -739,7 +738,10 @@ impl PipelineRunner {
                 .iter()
                 .find(|f| f.index == input_idx)
                 .ok_or_else(|| {
-                    anyhow!("Variant references missing input stream index {}", input_idx)
+                    anyhow!(
+                        "Variant references missing input stream index {}",
+                        input_idx
+                    )
                 })?;
             self.decoder.setup_decoder(stream, None)?;
         }
@@ -900,10 +902,39 @@ impl PipelineRunner {
                         warn!("Could not configure RTMP forwarder, no variants configured");
                         continue;
                     };
+                    let target = match ForwardTarget::parse(destination) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            warn!(
+                                "Skipping RTMP forwarder {}: {} ({})",
+                                redact_target(destination),
+                                err,
+                                err.reason()
+                            );
+                            continue;
+                        }
+                    };
+                    let connection = match target.connect(
+                        &self.handle,
+                        crate::egress::muxer_egress::FORWARD_RECONNECT_BACKOFF,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            warn!(
+                                "Skipping RTMP forwarder {}: {} ({})",
+                                target.redacted(),
+                                err,
+                                err.reason()
+                            );
+                            continue;
+                        }
+                    };
                     let mut muxer = unsafe {
-                        let dest = destination.to_owned();
                         Muxer::builder()
-                            .with_output_path(dest.as_str(), Some("flv"))?
+                            .with_output_path(connection.url.as_str(), Some("flv"))?
+                            .with_custom_options(|ctx| {
+                                crate::egress::muxer_egress::apply_protocol_whitelist(ctx)
+                            })
                             .build()?
                     };
                     for p in &cfg.plugins {
@@ -912,7 +943,14 @@ impl PipelineRunner {
                             egress_type: &e.kind,
                         })?;
                     }
-                    let fwd = MuxerEgress::new_rtmp_forward("RTMP Forward", muxer, g)?;
+                    let fwd = MuxerEgress::new_rtmp_forward(
+                        "RTMP Forward",
+                        muxer,
+                        g,
+                        target,
+                        connection,
+                        self.handle.clone(),
+                    )?;
                     setup_egress.push(Box::new(fwd));
                 }
                 #[cfg(feature = "egress-moq")]

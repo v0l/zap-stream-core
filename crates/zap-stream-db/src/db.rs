@@ -1,7 +1,7 @@
 use crate::{
-    AuditLog, AuditLogWithPubkeys, IngestEndpoint, Payment, PaymentType, PaymentsSummaryData,
-    StreamKeyType, User, UserHistoryEntry, UserPreviousStreams, UserStream, UserStreamForward,
-    UserStreamKey,
+    AuditLog, AuditLogWithPubkeys, GatewayApplied, GatewayOutcome, IngestEndpoint, Payment,
+    PaymentType, PaymentsSummaryData, StreamKeyType, User, UserHistoryEntry, UserPreviousStreams,
+    UserStream, UserStreamForward, UserStreamKey,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -146,9 +146,17 @@ impl ZapStreamDb {
         Ok(())
     }
 
+    pub async fn reset_stream_billing(&self, stream_id: &Uuid) -> Result<()> {
+        sqlx::query("update user_stream set duration = 0, cost = 0 where id = ?")
+            .bind(stream_id.to_string())
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_stream(&self, user_stream: &UserStream) -> Result<()> {
         sqlx::query(
-        "update user_stream set state = ?, starts = ?, ends = ?, title = ?, summary = ?, image = ?, thumb = ?, tags = ?, content_warning = ?, goal = ?, pinned = ?, cost = ?, duration = ?, fee = ?, event = ?, endpoint_id = ?, node_name = ?, stream_key_id = ?, external_video_id = ?, external_input_id = ? where id = ?",
+        "update user_stream set state = ?, starts = ?, ends = ?, title = ?, summary = ?, image = ?, thumb = ?, tags = ?, content_warning = ?, goal = ?, pinned = ?, fee = ?, event = ?, endpoint_id = ?, node_name = ?, stream_key_id = ?, external_video_id = ?, external_input_id = ? where id = ?",
     )
         .bind(&user_stream.state)
         .bind(user_stream.starts)
@@ -161,8 +169,6 @@ impl ZapStreamDb {
         .bind(&user_stream.content_warning)
         .bind(&user_stream.goal)
         .bind(&user_stream.pinned)
-        .bind(user_stream.cost)
-        .bind(user_stream.duration)
         .bind(user_stream.fee)
         .bind(&user_stream.event)
         .bind(user_stream.endpoint_id)
@@ -282,6 +288,14 @@ impl ZapStreamDb {
         Ok(result.last_insert_id())
     }
 
+    pub async fn get_all_forwards(&self) -> Result<Vec<UserStreamForward>> {
+        Ok(
+            sqlx::query_as("select * from user_stream_forward order by id")
+                .fetch_all(&self.db)
+                .await?,
+        )
+    }
+
     /// Get a single user forward
     pub async fn get_user_forward(&self, id: u64) -> Result<Option<UserStreamForward>> {
         Ok(
@@ -360,6 +374,16 @@ impl ZapStreamDb {
         )
     }
 
+    /// Get the streams bound to a user's stream keys
+    pub async fn get_user_keyed_streams(&self, user_id: u64) -> Result<Vec<UserStream>> {
+        Ok(sqlx::query_as(
+            "select s.* from user_stream s join user_stream_key k on k.stream_id = s.id where k.user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
     pub async fn get_user_stream_key_by_external_id(
         &self,
         external_id: &str,
@@ -375,12 +399,10 @@ impl ZapStreamDb {
     }
 
     pub async fn get_user_stream_key_by_id(&self, id: u64) -> Result<UserStreamKey> {
-        Ok(
-            sqlx::query_as("select * from user_stream_key where id = ?")
-                .bind(id)
-                .fetch_one(&self.db)
-                .await?,
-        )
+        Ok(sqlx::query_as("select * from user_stream_key where id = ?")
+            .bind(id)
+            .fetch_one(&self.db)
+            .await?)
     }
 
     /// Delete a stream key
@@ -419,6 +441,132 @@ impl ZapStreamDb {
         .execute(&self.db)
         .await?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_gateway_payment(
+        &self,
+        payment_hash: &[u8],
+        user_id: u64,
+        invoice: &str,
+        amount: i64,
+        expires: DateTime<Utc>,
+        gateway_id: &str,
+        reference: &str,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("insert into payment (payment_hash, user_id, invoice, amount, payment_type, fee, nostr, expires, external_data) values (?, ?, ?, ?, ?, 0, null, ?, ?)")
+            .bind(payment_hash)
+            .bind(user_id)
+            .bind(invoice)
+            .bind(amount)
+            .bind(PaymentType::TopUp)
+            .bind(expires)
+            .bind(gateway_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into gateway_payment (gateway_id, payment_hash, reference) values (?, ?, ?)",
+        )
+        .bind(gateway_id)
+        .bind(payment_hash)
+        .bind(reference)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn get_gateway_payment_status(&self, gateway_id: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("select status from gateway_payment where gateway_id = ?")
+                .bind(gateway_id)
+                .fetch_optional(&self.db)
+                .await?,
+        )
+    }
+
+    pub async fn get_gateway_payment_ids_to_poll(
+        &self,
+        older_than_secs: u64,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "select g.gateway_id from gateway_payment g join payment p on p.payment_hash = g.payment_hash where g.status = 'pending' and p.is_paid = false and p.created <= date_sub(current_timestamp(), interval ? second) and p.expires > date_sub(current_timestamp(), interval 1 day) order by p.created limit ?",
+        )
+        .bind(older_than_secs)
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    pub async fn apply_gateway_event(
+        &self,
+        event_id: &str,
+        event_type: &str,
+        gateway_id: &str,
+        outcome: GatewayOutcome,
+    ) -> Result<GatewayApplied> {
+        let mut tx = self.db.begin().await?;
+        let row: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "select payment_hash, status from gateway_payment where gateway_id = ? for update",
+        )
+        .bind(gateway_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((payment_hash, status)) = row else {
+            tx.rollback().await?;
+            return Ok(GatewayApplied::UnknownPayment);
+        };
+        let inserted = sqlx::query(
+            "insert ignore into gateway_event (event_id, gateway_id, event_type) values (?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(gateway_id)
+        .bind(event_type)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(GatewayApplied::DuplicateEvent);
+        }
+        let applied = match outcome {
+            GatewayOutcome::Paid if status != "paid" => {
+                let res = sqlx::query("update payment p join user u on p.user_id = u.id set p.is_paid = true, u.balance = u.balance + p.amount where p.payment_hash = ? and p.is_paid = false")
+                    .bind(&payment_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("update gateway_payment set status = 'paid' where gateway_id = ?")
+                    .bind(gateway_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if res.rows_affected() >= 1 {
+                    GatewayApplied::Credited
+                } else {
+                    GatewayApplied::NoChange
+                }
+            }
+            GatewayOutcome::Expired | GatewayOutcome::Cancelled if status == "pending" => {
+                let new_status = if matches!(outcome, GatewayOutcome::Expired) {
+                    "expired"
+                } else {
+                    "cancelled"
+                };
+                sqlx::query("update gateway_payment set status = ? where gateway_id = ?")
+                    .bind(new_status)
+                    .bind(gateway_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("update payment set expires = current_timestamp() where payment_hash = ? and is_paid = false and expires > current_timestamp()")
+                    .bind(&payment_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                GatewayApplied::Marked
+            }
+            _ => GatewayApplied::NoChange,
+        };
+        tx.commit().await?;
+        Ok(applied)
     }
 
     /// Update payment fee and mark as paid, also update users balance (for deposits/credits)
@@ -479,7 +627,7 @@ impl ZapStreamDb {
     /// Get pending payments
     pub async fn get_pending_payments(&self) -> Result<Vec<Payment>> {
         Ok(sqlx::query_as(
-        "select * from payment where is_paid = false and payment_type in (0,1) and expires > current_timestamp() order by created desc",
+        "select * from payment where is_paid = false and payment_type in (0,1) and payment_hash not in (select payment_hash from gateway_payment) and expires > current_timestamp() order by created desc",
     )
         .fetch_all(&self.db)
         .await?)
@@ -488,7 +636,7 @@ impl ZapStreamDb {
     /// Get expired but unpaid top-up/zap payments (for reconciliation after a backend outage)
     pub async fn get_expired_unpaid_payments(&self) -> Result<Vec<Payment>> {
         Ok(sqlx::query_as(
-        "select * from payment where is_paid = false and payment_type in (0,1) and expires <= current_timestamp() order by created desc",
+        "select * from payment where is_paid = false and payment_type in (0,1) and payment_hash not in (select payment_hash from gateway_payment) and expires <= current_timestamp() order by created desc",
     )
         .fetch_all(&self.db)
         .await?)
@@ -497,7 +645,7 @@ impl ZapStreamDb {
     /// Get the latest completed payment
     pub async fn get_latest_completed_payment(&self) -> Result<Option<Payment>> {
         Ok(sqlx::query_as(
-        "select * from payment where is_paid = true and payment_type in (0,1) order by created desc limit 1",
+        "select * from payment where is_paid = true and payment_type in (0,1) and payment_hash not in (select payment_hash from gateway_payment) order by created desc limit 1",
     )
         .fetch_optional(&self.db)
         .await?)
@@ -595,9 +743,10 @@ impl ZapStreamDb {
 
     /// Get total stream costs across all users
     pub async fn get_total_stream_costs(&self) -> Result<u64> {
-        let row = sqlx::query("select CAST(coalesce(sum(cost), 0) AS SIGNED) as total from user_stream")
-            .fetch_one(&self.db)
-            .await?;
+        let row =
+            sqlx::query("select CAST(coalesce(sum(cost), 0) AS SIGNED) as total from user_stream")
+                .fetch_one(&self.db)
+                .await?;
         Ok(row.try_get::<i64, _>("total")? as u64)
     }
 
@@ -611,9 +760,10 @@ impl ZapStreamDb {
 
     /// Get total balance across all users
     pub async fn get_total_balance(&self) -> Result<i64> {
-        let row = sqlx::query("select CAST(coalesce(sum(balance), 0) AS SIGNED) as total from user")
-            .fetch_one(&self.db)
-            .await?;
+        let row =
+            sqlx::query("select CAST(coalesce(sum(balance), 0) AS SIGNED) as total from user")
+                .fetch_one(&self.db)
+                .await?;
         Ok(row.try_get::<i64, _>("total")?)
     }
 
@@ -991,7 +1141,6 @@ impl ZapStreamDb {
         )
     }
 
-
     /// Get unified user history combining payments and completed streams with proper pagination
     pub async fn get_unified_user_history(
         &self,
@@ -1211,12 +1360,12 @@ impl ZapStreamDb {
 
     /// Get users with biggest balance offsets (balance discrepancies)
     /// Calculates the difference between current balance and expected balance based on transaction history
-    /// 
+    ///
     /// Expected balance calculation:
     /// - For all payment types: amount is added to balance when paid (includes negative amounts for withdrawals)
     /// - For Withdrawal payments (type 3): additionally, the fee is subtracted from balance
     /// - Stream costs are subtracted from balance
-    /// 
+    ///
     /// Balance offset = current_balance - expected_balance
     /// Positive offset = user has more balance than they should
     /// Negative offset = user has less balance than they should

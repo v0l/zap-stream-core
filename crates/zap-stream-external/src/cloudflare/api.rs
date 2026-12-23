@@ -4,14 +4,14 @@ use crate::cloudflare::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{any};
-use axum::{Router};
+use axum::routing::any;
 use chrono::{DateTime, Utc};
-use nostr_sdk::{Client, Event, JsonUtil, Kind, PublicKey, Tag, ToBech32};
 use nostr_sdk::prelude::Coordinate;
+use nostr_sdk::{Client, Event, JsonUtil, Kind, PublicKey, Tag, ToBech32};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,13 +23,17 @@ use tracing::log::error;
 use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
-use zap_stream::api_base::ApiBase;
+use zap_stream::api_base::{ApiBase, is_planned};
 use zap_stream::nostr::N53Publisher;
-use zap_stream::payments::LightningNode;
+use zap_stream::payments::PaymentBackends;
 use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
+use zap_stream_core::forward_target::ForwardTarget;
 use zap_stream_core::ingress::ConnectionInfo;
-use zap_stream_db::{IngestEndpoint, StreamKeyType, User, UserStream, UserStreamForward, UserStreamState, ZapStreamDb};
+use zap_stream_db::{
+    IngestEndpoint, StreamKeyType, User, UserStream, UserStreamForward, UserStreamState,
+    ZapStreamDb,
+};
 
 /// Sentinel error: no live streams found for a user during stream-end processing.
 /// Used for downcast-based matching instead of string comparison.
@@ -71,7 +75,10 @@ fn select_ingest_endpoint<'a>(
     {
         return Ok(selected);
     }
-    let default = endpoints.iter().min_by_key(|endpoint| endpoint.cost).unwrap();
+    let default = endpoints
+        .iter()
+        .min_by_key(|endpoint| endpoint.cost)
+        .unwrap();
     Ok(default)
 }
 
@@ -132,6 +139,7 @@ fn build_stream_key(row: &zap_stream_db::UserStreamKey, key: String) -> StreamKe
         created: row.created.timestamp(),
         expires: row.expires.map(|e| e.timestamp()),
         stream_id: row.stream_id.clone(),
+        stream: None,
     }
 }
 
@@ -155,7 +163,13 @@ fn slugify_title(title: &str) -> String {
     let slug: String = title
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let collapsed = slug
         .split('-')
@@ -305,6 +319,13 @@ fn plan_forward_outputs(
     let mut wanted: Vec<(String, String)> = forwards
         .iter()
         .filter(|f| !f.disabled)
+        .filter(|f| match ForwardTarget::parse(&f.target) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Skipping forward {}: {} ({})", f.id, e, e.reason());
+                false
+            }
+        })
         .filter_map(|f| match split_forward_target(&f.target) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -343,8 +364,8 @@ pub struct CfApiWrapper {
     api_base: ApiBase,
     /// Database instance
     db: ZapStreamDb,
-    /// Cache of live input data for users
-    live_input_cache: Arc<RwLock<HashMap<u64, LiveInput>>>,
+    /// Cache of live input data by input uid
+    live_input_cache: Arc<RwLock<HashMap<String, LiveInput>>>,
     /// Map input uid to stream id with TTL
     input_stream_map: Arc<RwLock<HashMap<String, (String, Instant)>>>,
     /// Terms of Service URL to return in account info
@@ -385,7 +406,7 @@ impl CfApiWrapper {
         token: CloudflareToken,
         db: ZapStreamDb,
         client: Client,
-        lightning: Arc<dyn LightningNode>,
+        lightning: PaymentBackends,
         stream_manager: StreamManager,
         public_url: String,
         endpoints_public_hostname: Option<String>,
@@ -421,7 +442,10 @@ impl CfApiWrapper {
 
     async fn register_input_mapping(&self, input_uid: &str, stream_id: &str) {
         let mut map = self.input_stream_map.write().await;
-        map.insert(input_uid.to_string(), (stream_id.to_string(), Instant::now()));
+        map.insert(
+            input_uid.to_string(),
+            (stream_id.to_string(), Instant::now()),
+        );
     }
 
     async fn remove_input_mapping(&self, input_uid: &str) {
@@ -431,10 +455,7 @@ impl CfApiWrapper {
 
     /// Identify the user and optional stream_key_id from a Cloudflare Live Input.
     /// Returns (User, None) for primary key streams, (User, Some(key_id)) for custom key streams.
-    async fn resolve_user_and_key(
-        &self,
-        input: &LiveInput,
-    ) -> Result<(User, Option<u64>)> {
+    async fn resolve_user_and_key(&self, input: &LiveInput) -> Result<(User, Option<u64>)> {
         // Path 1: user.external_id match -> primary key
         if let Some(user) = self.db.get_user_by_external_id(&input.uid).await? {
             return Ok((user, None));
@@ -508,11 +529,21 @@ impl CfApiWrapper {
                 "Resuming fixed stream {} for custom key {} (user {})",
                 stream.id, key_id, user.id
             );
+            // A new broadcast on a reused stream: it starts now (NIP-53), and so does
+            // its duration, which billing measures from `starts`
+            if stream.state != UserStreamState::Live {
+                stream.starts = Utc::now();
+                stream.duration = 0.0;
+            }
             stream.state = UserStreamState::Live;
             stream.endpoint_id = Some(endpoint.id);
             stream.ends = None;
             stream.external_input_id = Some(input.uid.clone());
             self.db.update_stream(&stream).await?;
+            if stream.duration == 0.0 {
+                let stream_uuid = Uuid::parse_str(&stream.id)?;
+                self.db.reset_stream_billing(&stream_uuid).await?;
+            }
             self.register_input_mapping(&input.uid, &stream.id).await;
             return Ok(stream);
         }
@@ -530,10 +561,7 @@ impl CfApiWrapper {
         let has_recent_stream = prev_streams
             .last_ended
             .map(|e| {
-                Utc::now()
-                    .timestamp()
-                    .abs_diff(e.timestamp())
-                    < Self::RECONNECT_WINDOW_SECONDS
+                Utc::now().timestamp().abs_diff(e.timestamp()) < Self::RECONNECT_WINDOW_SECONDS
             })
             .unwrap_or(false);
 
@@ -547,7 +575,9 @@ impl CfApiWrapper {
 
             info!(
                 "Resuming previous stream {} for user {} (within {}s grace window)",
-                stream.id, user.id, Self::RECONNECT_WINDOW_SECONDS
+                stream.id,
+                user.id,
+                Self::RECONNECT_WINDOW_SECONDS
             );
             stream.state = UserStreamState::Live;
             stream.endpoint_id = Some(endpoint.id);
@@ -581,7 +611,8 @@ impl CfApiWrapper {
             ..Default::default()
         };
         self.db.insert_stream(&new_stream).await?;
-        self.register_input_mapping(&input.uid, &new_stream.id).await;
+        self.register_input_mapping(&input.uid, &new_stream.id)
+            .await;
 
         Ok(new_stream)
     }
@@ -626,7 +657,7 @@ impl CfApiWrapper {
             self.live_input_cache
                 .write()
                 .await
-                .insert(user.id, response.clone());
+                .insert(response.uid.clone(), response.clone());
 
             Ok(response)
         } else {
@@ -641,7 +672,7 @@ impl CfApiWrapper {
             self.live_input_cache
                 .write()
                 .await
-                .insert(user.id, response.result.clone());
+                .insert(response.result.uid.clone(), response.result.clone());
             Ok(response.result)
         } else {
             bail!(
@@ -652,8 +683,9 @@ impl CfApiWrapper {
     }
 
     async fn get_user_live_input(&self, user: &User) -> Result<LiveInput> {
+        let external_id = user.external_id.as_ref().unwrap_or(&user.stream_key);
         let cache = self.live_input_cache.read().await;
-        if let Some(input) = cache.get(&user.id) {
+        if let Some(input) = cache.get(external_id) {
             return Ok(input.clone());
         }
         drop(cache);
@@ -674,7 +706,7 @@ impl CfApiWrapper {
 
     async fn get_user_live_input_by_input_id(&self, input_id: &str) -> Result<LiveInput> {
         let cache = self.live_input_cache.read().await;
-        if let Some(input) = cache.values().find(|i| i.uid == input_id) {
+        if let Some(input) = cache.get(input_id) {
             return Ok(input.clone());
         }
         drop(cache);
@@ -694,7 +726,7 @@ impl CfApiWrapper {
                 self.live_input_cache
                     .write()
                     .await
-                    .insert(user.id, response.result.clone());
+                    .insert(response.result.uid.clone(), response.result.clone());
                 return Ok(response.result);
             }
         }
@@ -903,7 +935,10 @@ impl CfApiWrapper {
                         match self.publish_stream_end(input).await {
                             Ok(()) => {}
                             Err(e) if e.downcast_ref::<NoLiveStreams>().is_some() => {
-                                info!("Disconnect webhook received but stream already ended (likely ended by poller): {}", e);
+                                info!(
+                                    "Disconnect webhook received but stream already ended (likely ended by poller): {}",
+                                    e
+                                );
                             }
                             Err(e) => return Err(e),
                         }
@@ -922,7 +957,11 @@ impl CfApiWrapper {
                     );
                     // Look up the stream that was produced by this CF Live Input.
                     // external_input_id is set at stream start, so this is a direct match.
-                    let Some(mut stream) = self.db.get_stream_by_external_input_id(&v.live_input).await? else {
+                    let Some(mut stream) = self
+                        .db
+                        .get_stream_by_external_input_id(&v.live_input)
+                        .await?
+                    else {
                         warn!(
                             "No stream found for input {}, skipping Video Asset update",
                             v.live_input
@@ -939,7 +978,10 @@ impl CfApiWrapper {
                                     let status = &resp.result.default.status;
                                     info!(
                                         "create_download for video {} (attempt {}/3): CF status={}, percentComplete={}",
-                                        v.uid, attempt, status, resp.result.default.percent_complete
+                                        v.uid,
+                                        attempt,
+                                        status,
+                                        resp.result.default.percent_complete
                                     );
                                     if status == "ready" || status == "inprogress" {
                                         info!("Enabled MP4 download for video {}: {}", v.uid, url);
@@ -967,9 +1009,16 @@ impl CfApiWrapper {
                             warn!("Giving up on MP4 download for {} after 3 attempts", v.uid);
                         }
                     }
-                    if apply_video_asset_to_stream(&mut stream, &v) {
+                    // A stream planned again has moved on from this recording
+                    if stream.state != UserStreamState::Planned
+                        && apply_video_asset_to_stream(&mut stream, &v)
+                    {
                         let event = self
-                            .publish_stream_event_with_download(&stream, &user, download_url.as_deref())
+                            .publish_stream_event_with_download(
+                                &stream,
+                                &user,
+                                download_url.as_deref(),
+                            )
                             .await?;
                         stream.event = Some(event.as_json());
                         self.db.update_stream(&stream).await?;
@@ -1004,7 +1053,8 @@ impl CfApiWrapper {
         if should_skip_duplicate_webhook(mapped.as_ref()) {
             info!(
                 "Skipping duplicate live_input.connected webhook for input {}: stream {} is already Live",
-                input.uid, mapped.unwrap().id
+                input.uid,
+                mapped.unwrap().id
             );
             return Ok(());
         }
@@ -1057,13 +1107,24 @@ impl CfApiWrapper {
                 .delete_live_input_output(input_uid, &output_uid)
                 .await
             {
-                warn!("Failed to delete output {} on input {}: {}", output_uid, input_uid, e);
+                warn!(
+                    "Failed to delete output {} on input {}: {}",
+                    output_uid, input_uid, e
+                );
             }
         }
         for (url, key) in plan.create {
-            match self.client.create_live_input_output(input_uid, &url, &key).await {
+            match self
+                .client
+                .create_live_input_output(input_uid, &url, &key)
+                .await
+            {
                 Ok(r) if r.success => {}
-                Ok(r) => warn!("Failed to create output on input {}: {:?}", input_uid, r.errors.first()),
+                Ok(r) => warn!(
+                    "Failed to create output on input {}: {:?}",
+                    input_uid,
+                    r.errors.first()
+                ),
                 Err(e) => warn!("Failed to create output on input {}: {}", input_uid, e),
             }
         }
@@ -1176,29 +1237,38 @@ impl CfApiWrapper {
             Tag::parse(["p", hex::encode(&user.pubkey).as_str(), "", "host"])?,
             Tag::parse(["service", self.map_to_public_url("api/v1")?.as_str()])?,
         ];
-        let input = self.get_user_live_input(user).await?;
-        match (&stream.state, self.get_streaming_url(&stream, &input)?) {
-            (&UserStreamState::Live, Some(u)) => {
-                extra_tags.push(Tag::parse(["streaming", u.as_str()])?)
+        // A planned stream has no URL yet, and looking up the live input creates one if missing
+        if stream.state != UserStreamState::Planned {
+            // A stream records the input it went live on, which may be a custom key's
+            let input = match &stream.external_input_id {
+                Some(input_id) => self.get_user_live_input_by_input_id(input_id).await?,
+                None => self.get_user_live_input(user).await?,
+            };
+            match (&stream.state, self.get_streaming_url(&stream, &input)?) {
+                (&UserStreamState::Live, Some(u)) => {
+                    extra_tags.push(Tag::parse(["streaming", u.as_str()])?)
+                }
+                (&UserStreamState::Ended, Some(u)) => {
+                    extra_tags.push(Tag::parse(["recording", u.as_str()])?)
+                }
+                _ => {}
             }
-            (&UserStreamState::Ended, Some(u)) => {
-                extra_tags.push(Tag::parse(["recording", u.as_str()])?)
-            }
-            _ => {}
         }
         if let Some(url) = download_url {
             extra_tags.push(Tag::parse(["download", url])?);
         }
         let alt_text = build_alt_text(&self.signer_pubkey, stream, &self.client_url)?;
-        let ev = self.n53.stream_to_event(stream, extra_tags, Some(alt_text)).await?;
+        let ev = self
+            .n53
+            .stream_to_event(stream, extra_tags, Some(alt_text))
+            .await?;
         self.n53.publish(&ev).await?;
         info!("Published stream event {}", ev.id.to_hex());
         Ok(ev)
     }
 
     pub async fn publish_stream_event(&self, stream: &UserStream, user: &User) -> Result<Event> {
-        self.publish_stream_event_full(stream, user, None)
-            .await
+        self.publish_stream_event_full(stream, user, None).await
     }
 
     async fn publish_stream_event_with_download(
@@ -1249,13 +1319,9 @@ impl CfApiWrapper {
         Ok(balance <= 0)
     }
 
-    /// Re-publish the Nostr event for a live stream after its metadata changed.
-    /// No-op for streams that are not currently live.
+    /// Re-publish the Nostr event for a stream after its metadata changed.
     async fn republish_stream_event(&self, stream_id: &Uuid) -> Result<()> {
         let mut stream = self.db.get_stream(stream_id).await?;
-        if stream.state != UserStreamState::Live {
-            return Ok(());
-        }
         let user = self.db.get_user(stream.user_id).await?;
         let event = self.publish_stream_event(&stream, &user).await?;
         stream.event = Some(event.as_json());
@@ -1327,19 +1393,26 @@ impl CfApiWrapper {
         let webhook_url = url.to_string();
 
         // Step 1: Find or create an alerting webhook destination matching our URL
-        let destination_id = if let Ok(destinations) =
-            self.client.get_alerting_webhook_destinations().await
-        {
-            if let Some(dest) = destinations
-                .result
-                .iter()
-                .find(|d| d.url.as_deref() == Some(&webhook_url))
-            {
-                info!(
-                    "Notification destination already registered: {}",
-                    webhook_url
-                );
-                dest.id.clone()
+        let destination_id =
+            if let Ok(destinations) = self.client.get_alerting_webhook_destinations().await {
+                if let Some(dest) = destinations
+                    .result
+                    .iter()
+                    .find(|d| d.url.as_deref() == Some(&webhook_url))
+                {
+                    info!(
+                        "Notification destination already registered: {}",
+                        webhook_url
+                    );
+                    dest.id.clone()
+                } else {
+                    let dest = self
+                        .client
+                        .create_alerting_webhook_destination("ZS Core Webhook", &webhook_url)
+                        .await?;
+                    info!("Notification destination created: {}", webhook_url);
+                    dest.result.id
+                }
             } else {
                 let dest = self
                     .client
@@ -1347,15 +1420,7 @@ impl CfApiWrapper {
                     .await?;
                 info!("Notification destination created: {}", webhook_url);
                 dest.result.id
-            }
-        } else {
-            let dest = self
-                .client
-                .create_alerting_webhook_destination("ZS Core Webhook", &webhook_url)
-                .await?;
-            info!("Notification destination created: {}", webhook_url);
-            dest.result.id
-        };
+            };
 
         // Step 2: Find or create a notification policy for stream_live_notifications
         // If a policy exists, update it to use our destination (handles switching
@@ -1434,12 +1499,11 @@ impl ZapStreamApi for CfApiWrapper {
     }
 
     async fn update_event(&self, auth: Nip98Auth, patch: PatchEvent) -> Result<()> {
-        self.api_base.update_event(auth, patch.clone()).await?;
-
         // Republish the kind 30311 event immediately so metadata edits appear on
         // Nostr right away. Without this the change only lands on the next poller
         // publish (viewer-count driven), which can take several minutes or never.
-        if let Some(id) = patch.id
+        if self.api_base.update_event(auth, patch.clone()).await?
+            && let Some(id) = patch.id
             && let Ok(uuid) = id.parse::<Uuid>()
             && let Err(e) = self.republish_stream_event(&uuid).await
         {
@@ -1457,13 +1521,12 @@ impl ZapStreamApi for CfApiWrapper {
         auth: Nip98Auth,
         req: ForwardRequest,
     ) -> Result<ForwardResponse> {
-        let uid = self.db.upsert_user(&auth.pubkey).await?;
         // outputs need the stream key split off the url, reject targets without one
         split_forward_target(&req.target)?;
         // outputs are attached to whichever input goes live, see sync_forward_outputs
         let fwd_id = self
-            .db
-            .create_forward(uid, &req.name, &req.target, None)
+            .api_base
+            .create_forward(auth.pubkey, &req.name, &req.target)
             .await?;
         Ok(ForwardResponse { id: fwd_id })
     }
@@ -1493,8 +1556,8 @@ impl ZapStreamApi for CfApiWrapper {
         if fwd.user_id != uid {
             bail!("Forward not found");
         }
-        self.db
-            .update_forward_disabled(uid, id, req.disabled)
+        self.api_base
+            .update_forward(auth.pubkey, id, req.disabled)
             .await?;
         Ok(ForwardResponse { id })
     }
@@ -1532,6 +1595,10 @@ impl ZapStreamApi for CfApiWrapper {
                 }
             }
         }
+        let mut events = self.api_base.get_stream_key_events(uid).await?;
+        for key in out.iter_mut() {
+            key.stream = events.remove(&key.stream_id);
+        }
         Ok(out)
     }
 
@@ -1540,6 +1607,7 @@ impl ZapStreamApi for CfApiWrapper {
         auth: Nip98Auth,
         req: CreateStreamKeyRequest,
     ) -> Result<CreateStreamKeyResponse> {
+        let planned = is_planned(&req.status)?;
         let uid = self.db.upsert_user(&auth.pubkey).await?;
         let stream_id = Uuid::new_v4();
         let pk = PublicKey::from_slice(&auth.pubkey)?;
@@ -1554,7 +1622,8 @@ impl ZapStreamApi for CfApiWrapper {
         let mut new_stream = zap_stream_db::UserStream {
             id: stream_id.to_string(),
             user_id: uid,
-            starts: Utc::now(),
+            starts: req.starts.unwrap_or_else(Utc::now),
+            ends: req.ends,
             state: zap_stream_db::UserStreamState::Planned,
             title: req.event.title,
             summary: req.event.summary,
@@ -1581,9 +1650,20 @@ impl ZapStreamApi for CfApiWrapper {
         new_stream.stream_key_id = Some(key_id);
         self.db.update_stream(&new_stream).await?;
 
+        let mut event = None;
+        if planned {
+            match self.republish_stream_event(&stream_id).await {
+                Ok(()) => event = self.db.get_stream(&stream_id).await?.event,
+                Err(e) => warn!(
+                    "Failed to publish nostr event for stream {}: {}",
+                    stream_id, e
+                ),
+            }
+        }
+
         Ok(CreateStreamKeyResponse {
             key: input.rtmps.stream_key,
-            event: None,
+            event,
         })
     }
 
@@ -1668,23 +1748,25 @@ fn build_alt_text(pubkey: &PublicKey, stream: &UserStream, client_url: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_custom_ingest_domain, apply_video_asset_to_stream, build_account_endpoints,
-        build_alt_text, build_stream_key, get_download_url, resolve_client_url, resolve_tos_url,
-        select_ingest_endpoint, should_skip_duplicate_webhook,
-        billable_duration, cost_for_duration, slugify_title, ViewerCountTracker,
-        plan_forward_outputs, split_forward_target, ForwardOutputPlan,
+        ForwardOutputPlan, ViewerCountTracker, apply_custom_ingest_domain,
+        apply_video_asset_to_stream, billable_duration, build_account_endpoints, build_alt_text,
+        build_stream_key, cost_for_duration, get_download_url, plan_forward_outputs,
+        resolve_client_url, resolve_tos_url, select_ingest_endpoint, should_skip_duplicate_webhook,
+        slugify_title, split_forward_target,
     };
-    use crate::cloudflare::{LiveInput, Playback, RtmpsEndpoint, SrtEndpoint, VideoAssetStatus, VideoAssetWebhook};
-    use mockito::Server;
-    use std::time::Duration;
-    use nostr_sdk::Keys;
-    use chrono::Utc;
-    use zap_stream_db::IngestEndpoint;
-    use zap_stream_db::UserStreamKey;
-    use zap_stream_db::UserStream;
-    use zap_stream_db::UserStreamState;
-    use zap_stream_db::UserStreamForward;
     use crate::cloudflare::LiveInputOutput;
+    use crate::cloudflare::{
+        LiveInput, Playback, RtmpsEndpoint, SrtEndpoint, VideoAssetStatus, VideoAssetWebhook,
+    };
+    use chrono::Utc;
+    use mockito::Server;
+    use nostr_sdk::Keys;
+    use std::time::Duration;
+    use zap_stream_db::IngestEndpoint;
+    use zap_stream_db::UserStream;
+    use zap_stream_db::UserStreamForward;
+    use zap_stream_db::UserStreamKey;
+    use zap_stream_db::UserStreamState;
 
     fn sample_ingests() -> Vec<IngestEndpoint> {
         vec![
@@ -1692,9 +1774,7 @@ mod tests {
                 id: 1,
                 name: "Good".to_string(),
                 cost: 2500,
-                capabilities: Some(
-                    "variant:2160:20000000,variant:1440:12000000".to_string(),
-                ),
+                capabilities: Some("variant:2160:20000000,variant:1440:12000000".to_string()),
             },
             IngestEndpoint {
                 id: 2,
@@ -1870,10 +1950,7 @@ mod tests {
             resolve_tos_url(Some("https://tos.example")),
             "https://tos.example"
         );
-        assert_eq!(
-            resolve_tos_url(None),
-            "https://zap.stream/tos"
-        );
+        assert_eq!(resolve_tos_url(None), "https://zap.stream/tos");
     }
 
     #[test]
@@ -1886,17 +1963,18 @@ mod tests {
             resolve_client_url(Some("https://client.example/")),
             "https://client.example"
         );
-        assert_eq!(
-            resolve_client_url(None),
-            "https://zap.stream"
-        );
+        assert_eq!(resolve_client_url(None), "https://zap.stream");
     }
 
     #[test]
     fn build_alt_text_uses_configured_client_url() {
         let keys = Keys::generate();
-        let alt_text = build_alt_text(&keys.public_key(), &sample_stream(), "https://client.example")
-            .unwrap();
+        let alt_text = build_alt_text(
+            &keys.public_key(),
+            &sample_stream(),
+            "https://client.example",
+        )
+        .unwrap();
 
         assert!(alt_text.starts_with("Watch live on https://client.example/"));
     }
@@ -2019,8 +2097,10 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 600.0, // 10 minutes
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd".to_string(),
+                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8"
+                    .to_string(),
+                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd"
+                    .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2031,7 +2111,10 @@ mod tests {
         let url = get_download_url(&asset, None);
         assert_eq!(
             url,
-            Some("https://customer-test.cloudflarestream.com/video-uid-abc/downloads/default.mp4".to_string())
+            Some(
+                "https://customer-test.cloudflarestream.com/video-uid-abc/downloads/default.mp4"
+                    .to_string()
+            )
         );
     }
 
@@ -2042,8 +2125,10 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 600.0,
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd".to_string(),
+                hls: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.m3u8"
+                    .to_string(),
+                dash: "https://customer-test.cloudflarestream.com/video-uid-abc/manifest/video.mpd"
+                    .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2065,8 +2150,12 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 14401.0, // just over 4 hours
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.mpd".to_string(),
+                hls:
+                    "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.m3u8"
+                        .to_string(),
+                dash:
+                    "https://customer-test.cloudflarestream.com/video-uid-long/manifest/video.mpd"
+                        .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2085,8 +2174,12 @@ mod tests {
             thumbnail: "https://example.com/thumb.jpg".to_string(),
             duration: 14400.0, // exactly 4 hours
             playback: Playback {
-                hls: "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.m3u8".to_string(),
-                dash: "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.mpd".to_string(),
+                hls:
+                    "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.m3u8"
+                        .to_string(),
+                dash:
+                    "https://customer-test.cloudflarestream.com/video-uid-exact/manifest/video.mpd"
+                        .to_string(),
             },
             live_input: "input-uid".to_string(),
             status: VideoAssetStatus {
@@ -2232,7 +2325,8 @@ mod tests {
 
     #[test]
     fn split_forward_target_separates_stream_key() {
-        let (url, key) = split_forward_target("rtmps://a.rtmps.youtube.com:443/live2/abcd-1234").unwrap();
+        let (url, key) =
+            split_forward_target("rtmps://a.rtmps.youtube.com:443/live2/abcd-1234").unwrap();
         assert_eq!(url, "rtmps://a.rtmps.youtube.com:443/live2");
         assert_eq!(key, "abcd-1234");
     }
@@ -2306,12 +2400,31 @@ mod tests {
     fn plan_is_a_no_op_when_input_is_in_sync() {
         let forwards = vec![forward(1, "rtmp://yt.example/live2/key1", false)];
         let outputs = vec![output("o1", "rtmp://yt.example/live2", "key1", true)];
-        assert_eq!(plan_forward_outputs(&forwards, &outputs), ForwardOutputPlan::default());
+        assert_eq!(
+            plan_forward_outputs(&forwards, &outputs),
+            ForwardOutputPlan::default()
+        );
+    }
+
+    #[test]
+    fn plan_skips_forwards_core_would_skip() {
+        let forwards = vec![
+            forward(1, "rtmp://127.0.0.1/app/key1", false),
+            forward(2, "rtmp://localhost/app/key2", false),
+            forward(3, "http://yt.example/live2/key3", false),
+        ];
+        assert_eq!(
+            plan_forward_outputs(&forwards, &[]),
+            ForwardOutputPlan::default()
+        );
     }
 
     #[test]
     fn plan_skips_forwards_with_invalid_targets() {
         let forwards = vec![forward(1, "rtmp://host", false)];
-        assert_eq!(plan_forward_outputs(&forwards, &[]), ForwardOutputPlan::default());
+        assert_eq!(
+            plan_forward_outputs(&forwards, &[]),
+            ForwardOutputPlan::default()
+        );
     }
 }

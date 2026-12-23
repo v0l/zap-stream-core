@@ -12,6 +12,8 @@ mod hls;
 pub use hls::*;
 mod zap;
 pub use zap::*;
+mod gateway;
+pub use gateway::*;
 #[cfg(feature = "ffmpeg")]
 mod multitrack;
 #[cfg(feature = "ffmpeg")]

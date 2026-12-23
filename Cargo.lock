@@ -2478,6 +2478,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ip_network"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa2f047c0a98b2f299aa5d6d7088443570faae494e9ae1305e48be000c9e0eb1"
+
+[[package]]
 name = "ipnet"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3460,6 +3466,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64",
+ "serde_core",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3998,6 +4014,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5fae430c6b28f1ad601274e78b7dffa0546de0b73b4cd32f46723c0c2a16f7a5"
 dependencies = [
  "aws-lc-rs",
+ "pem",
  "ring",
  "rustls-pki-types",
  "time",
@@ -7120,6 +7137,7 @@ dependencies = [
  "ffmpeg-rs-raw",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
  "http-range-header",
  "libc",
  "lnurl-rs",
@@ -7130,15 +7148,18 @@ dependencies = [
  "nwc",
  "payments-rs",
  "redis",
+ "reqwest 0.13.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "subtle",
  "sysinfo",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util 0.7.17",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -7182,19 +7203,24 @@ dependencies = [
  "futures-util",
  "hang",
  "hex",
+ "ip_network",
  "itertools 0.14.0",
  "libc",
  "m3u8-rs",
  "prometheus",
+ "rcgen",
  "resvg",
  "ringbuf",
  "rml_rtmp",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "sha2 0.10.9",
  "srt-tokio",
  "tempfile",
  "tiny-skia",
  "tokio",
+ "tokio-rustls",
  "tokio-util 0.7.17",
  "tracing",
  "tracing-appender",

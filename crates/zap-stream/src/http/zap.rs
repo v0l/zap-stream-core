@@ -45,6 +45,9 @@ where
                 "/.well-known/lnurlp/{name}",
                 get(
                     async |State(this): State<ZapRouter<T>>, Path(name): Path<String>| {
+                        if !this.handler.zaps_enabled() {
+                            return Err(Json(Lud06Error::error(crate::payments::ZAPS_UNAVAILABLE)));
+                        }
                         if let Ok(pk) = hex::decode(&name)
                             && this
                                 .db
@@ -101,6 +104,9 @@ where
                     async |State(this): State<ZapRouter<T>>,
                            Path(name): Path<String>,
                            Query(q): Query<ZapQuery>| {
+                        if !this.handler.zaps_enabled() {
+                            return Err(Json(Lud06Error::error(crate::payments::ZAPS_UNAVAILABLE)));
+                        }
                         let target_user = if let Ok(pk) = hex::decode(&name) {
                             this.db
                                 .get_user_by_pubkey(
@@ -133,9 +139,15 @@ where
                         }
                         let topup = this
                             .handler
-                            .topup(user_pubkey.to_bytes(), q.amount, q.nostr)
+                            .zap_invoice(user_pubkey.to_bytes(), q.amount, q.nostr)
                             .await
-                            .map_err(|_| Json(Lud06Error::error("internal handler error")))?;
+                            .map_err(|e| {
+                                if e.to_string() == crate::payments::ZAPS_UNAVAILABLE {
+                                    Json(Lud06Error::error(crate::payments::ZAPS_UNAVAILABLE))
+                                } else {
+                                    Json(Lud06Error::error("internal handler error"))
+                                }
+                            })?;
                         let rsp = LnURLPayInvoice::new(topup.pr);
                         Ok(Json(rsp))
                     },

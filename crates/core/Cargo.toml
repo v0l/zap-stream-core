@@ -19,7 +19,10 @@ debug-hls = ["egress-hls"]
 
 [dependencies]
 ffmpeg-rs-raw = { workspace = true, optional = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 tokio-util.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -31,6 +34,7 @@ hex.workspace = true
 itertools.workspace = true
 sha2.workspace = true
 url.workspace = true
+ip_network = "0.4"
 chrono.workspace = true
 
 futures-util = "0.3"
@@ -59,4 +63,5 @@ hang = { git = "https://github.com/kixelated/moq.git", rev = "b100eeaf1264057e9c
 
 [dev-dependencies]
 tempfile = "3.8.1"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 

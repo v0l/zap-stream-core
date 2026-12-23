@@ -29,6 +29,10 @@ required-features = ["pipeline"]
 path = "src/bin/import_tool.rs"
 name = "import-tool"
 
+[[bin]]
+path = "src/bin/forward_audit.rs"
+name = "forward-audit"
+
 [dependencies]
 zap-stream-db = { path = "../zap-stream-db", default-features = false }
 zap-stream-core = { path = "../core", default-features = false }
@@ -51,6 +55,9 @@ url.workspace = true
 m3u8-rs.workspace = true
 data-encoding.workspace = true
 sha2.workspace = true
+hmac = "0.12"
+subtle = "2"
+reqwest = { version = "0.13", features = ["json"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "chrono"] }
 nostr-sdk.workspace = true
 ctrlc.workspace = true
@@ -82,3 +89,4 @@ tokio-stream = "0.1"
 
 [dev-dependencies]
 tempfile = "3.8.1"
+tower = { version = "0.5", features = ["util"] }
