@@ -1,6 +1,9 @@
 use crate::egress::{Egress, EgressResult};
 use crate::overseer::Overseer;
 use crate::pipeline::PipelinePlugin;
+use crate::pipeline::work_queue::{
+    QueueItem, WorkReceiver, WorkSender, host_free_memory, work_queue,
+};
 use crate::variant::VariantStream;
 use anyhow::{Result, anyhow, bail};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
@@ -8,16 +11,11 @@ use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
 };
 use ffmpeg_rs_raw::{AudioFifo, AvFrameRef, AvPacketRef, Encoder, Resample, Scaler, rstr};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
 use tracing::{error, info, trace, warn};
 use uuid::Uuid;
-
-/// Maximum number of work items to buffer per worker thread
-/// At 60fps, this represents approximately 2 seconds of buffering
-const WORKER_QUEUE_CAPACITY: usize = 120;
 
 /// Maximum number of consecutive processing errors before the worker thread
 /// gives up. A permanently broken encoder/muxer would otherwise spin forever,
@@ -37,6 +35,37 @@ pub enum WorkerThreadCommand {
     Flush,
 }
 
+impl QueueItem for WorkerThreadCommand {
+    fn droppable_bytes(&self) -> Option<u64> {
+        match self {
+            Self::EncodeFrame { frame } | Self::SaveThumbnail { frame, .. } if frame.width > 0 => {
+                Some(
+                    frame
+                        .buf
+                        .iter()
+                        .filter(|b| !b.is_null())
+                        .map(|b| unsafe { (**b).size as u64 })
+                        .sum(),
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn queue_depth(variants: &[VariantStream]) -> usize {
+    variants
+        .iter()
+        .filter_map(|v| match v {
+            VariantStream::Video(v) => Some(v.gop as usize),
+            VariantStream::CopyVideo(v) => Some(v.fps.ceil() as usize),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// A pipeline worker thread handles all the frames/packets for a specific variant
 pub struct PipelineWorkerThread {
     pipeline_id: Uuid,
@@ -51,8 +80,8 @@ pub struct PipelineWorkerThread {
     overseer: Arc<dyn Overseer>,
     plugin: Option<Arc<dyn PipelinePlugin>>,
 
-    work_queue_tx: Option<SyncSender<WorkerThreadCommand>>,
-    work_queue_rx: Receiver<WorkerThreadCommand>,
+    work_queue_tx: Option<WorkSender<WorkerThreadCommand>>,
+    work_queue_rx: WorkReceiver<WorkerThreadCommand>,
 
     did_flush: bool,
 
@@ -65,7 +94,7 @@ pub struct PipelineWorkerThread {
 }
 
 impl PipelineWorkerThread {
-    pub fn sender(&mut self) -> Option<SyncSender<WorkerThreadCommand>> {
+    pub(crate) fn sender(&mut self) -> Option<WorkSender<WorkerThreadCommand>> {
         self.work_queue_tx.take()
     }
 
@@ -218,7 +247,11 @@ impl PipelineWorkerThread {
                 // target keyframe interval in seconds; gop is fps*2 by default so
                 // this evaluates to the intended interval even when the reported
                 // fps doesn't match the real delivered frame rate
-                let kf_secs = if v.fps > 0.0 { v.gop as f64 / v.fps as f64 } else { 2.0 };
+                let kf_secs = if v.fps > 0.0 {
+                    v.gop as f64 / v.fps as f64
+                } else {
+                    2.0
+                };
                 let tb = unsafe { (*enc_ctx).time_base };
                 let kf_ticks = if tb.num > 0 && tb.den > 0 {
                     (kf_secs * tb.den as f64 / tb.num as f64) as i64
@@ -415,8 +448,8 @@ pub struct PipelineWorkerThreadBuilder {
     scaler: Option<Scaler>,
     encoder: Option<Encoder>,
     resampler: Option<(Resample, AudioFifo)>,
-    work_queue_tx: SyncSender<WorkerThreadCommand>,
-    work_queue_rx: Receiver<WorkerThreadCommand>,
+    queue_depth: usize,
+    live: bool,
 }
 
 impl PipelineWorkerThreadBuilder {
@@ -444,15 +477,28 @@ impl PipelineWorkerThreadBuilder {
         self
     }
 
+    pub fn with_queue(mut self, depth: usize, live: bool) -> Self {
+        self.queue_depth = depth;
+        self.live = live;
+        self
+    }
+
     pub fn set_plugin(&mut self, plugin: Arc<dyn PipelinePlugin>) {
         self.plugin = Some(plugin);
     }
 
     pub fn build(self) -> Result<PipelineWorkerThread> {
         let overseer = self.overseer.ok_or(anyhow!("Overseer not set"))?;
+        let pipeline_id = self.pipeline_id.ok_or(anyhow!("Pipeline ID not set"))?;
+        let (tx, rx) = work_queue(
+            self.queue_depth,
+            format!("pipeline {} variant {}", pipeline_id, self.variant.id()),
+            self.live,
+            host_free_memory,
+        );
 
         Ok(PipelineWorkerThread {
-            pipeline_id: self.pipeline_id.ok_or(anyhow!("Pipeline ID not set"))?,
+            pipeline_id,
             handle: self.handle.ok_or(anyhow!("Handle not set"))?,
             variant: self.variant,
             scaler: self.scaler,
@@ -465,8 +511,8 @@ impl PipelineWorkerThreadBuilder {
                 self.plugin
             },
             overseer,
-            work_queue_tx: Some(self.work_queue_tx),
-            work_queue_rx: self.work_queue_rx,
+            work_queue_tx: Some(tx),
+            work_queue_rx: rx,
             did_flush: false,
             last_forced_keyframe_pts: None,
         })
@@ -479,7 +525,6 @@ impl TryFrom<&VariantStream> for PipelineWorkerThreadBuilder {
         match value {
             VariantStream::Video(v) => {
                 let enc = v.create_encoder(true)?;
-                let (tx, rx) = sync_channel(WORKER_QUEUE_CAPACITY);
                 Ok(Self {
                     pipeline_id: None,
                     handle: None,
@@ -495,8 +540,8 @@ impl TryFrom<&VariantStream> for PipelineWorkerThreadBuilder {
                     },
                     encoder: Some(enc),
                     resampler: None,
-                    work_queue_tx: tx,
-                    work_queue_rx: rx,
+                    queue_depth: 1,
+                    live: false,
                 })
             }
             VariantStream::Audio(a) => {
@@ -504,7 +549,6 @@ impl TryFrom<&VariantStream> for PipelineWorkerThreadBuilder {
                 let fmt = unsafe { std::mem::transmute(a.sample_format_id()?) };
                 let rs = Resample::new(fmt, a.sample_rate as _, a.channels as _);
                 let f = AudioFifo::new(fmt, a.channels as _)?;
-                let (tx, rx) = sync_channel(WORKER_QUEUE_CAPACITY);
                 Ok(Self {
                     pipeline_id: None,
                     handle: None,
@@ -516,45 +560,197 @@ impl TryFrom<&VariantStream> for PipelineWorkerThreadBuilder {
                     scaler: None,
                     encoder: Some(enc),
                     resampler: Some((rs, f)),
-                    work_queue_tx: tx,
-                    work_queue_rx: rx,
+                    queue_depth: 1,
+                    live: false,
                 })
             }
             VariantStream::Subtitle { .. } => todo!(),
-            VariantStream::CopyVideo(_) | VariantStream::CopyAudio(_) => {
-                let (tx, rx) = sync_channel(WORKER_QUEUE_CAPACITY);
-                Ok(Self {
-                    pipeline_id: None,
-                    handle: None,
-                    egress: None,
-                    overseer: None,
-                    plugin: None,
-                    plugin_name: None,
-                    variant: value.clone(),
-                    scaler: None,
-                    encoder: None,
-                    resampler: None,
-                    work_queue_tx: tx,
-                    work_queue_rx: rx,
-                })
-            }
-            VariantStream::Plugin { name, .. } => {
-                let (tx, rx) = sync_channel(WORKER_QUEUE_CAPACITY);
-                Ok(Self {
-                    pipeline_id: None,
-                    handle: None,
-                    egress: None,
-                    overseer: None,
-                    plugin: None,
-                    plugin_name: Some(name.to_string()),
-                    variant: value.clone(),
-                    scaler: None,
-                    encoder: None,
-                    resampler: None,
-                    work_queue_tx: tx,
-                    work_queue_rx: rx,
-                })
-            }
+            VariantStream::CopyVideo(_) | VariantStream::CopyAudio(_) => Ok(Self {
+                pipeline_id: None,
+                handle: None,
+                egress: None,
+                overseer: None,
+                plugin: None,
+                plugin_name: None,
+                variant: value.clone(),
+                scaler: None,
+                encoder: None,
+                resampler: None,
+                queue_depth: 1,
+                live: false,
+            }),
+            VariantStream::Plugin { name, .. } => Ok(Self {
+                pipeline_id: None,
+                handle: None,
+                egress: None,
+                overseer: None,
+                plugin: None,
+                plugin_name: Some(name.to_string()),
+                variant: value.clone(),
+                scaler: None,
+                encoder: None,
+                resampler: None,
+                queue_depth: 1,
+                live: false,
+            }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingress::{ConnectionInfo, IngressInfo};
+    use crate::overseer::{ConnectResult, StatsType};
+    use crate::pipeline::{ConfigurableEgress, PipelineConfig, PipelinePluginConfigurationResult};
+    use async_trait::async_trait;
+    use ffmpeg_rs_raw::ffmpeg_sys_the_third::{av_frame_alloc, av_frame_get_buffer};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    struct NoOverseer;
+
+    #[async_trait]
+    impl Overseer for NoOverseer {
+        async fn check_streams(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn connect(&self, _: &ConnectionInfo) -> Result<ConnectResult> {
+            bail!("not used")
+        }
+        async fn start_stream(
+            &self,
+            _: &ConnectionInfo,
+            _: &IngressInfo,
+        ) -> Result<PipelineConfig> {
+            bail!("not used")
+        }
+        async fn on_segments(
+            &self,
+            _: &Uuid,
+            _: &Vec<crate::egress::EgressSegment>,
+            _: &Vec<crate::egress::EgressSegment>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn on_thumbnail(&self, _: &Uuid, _: usize, _: usize, _: &PathBuf) -> Result<()> {
+            Ok(())
+        }
+        async fn on_end(&self, _: &Uuid) -> Result<()> {
+            Ok(())
+        }
+        async fn on_update(&self, _: &Uuid) -> Result<()> {
+            Ok(())
+        }
+        async fn on_stats(&self, _: &Uuid, _: StatsType) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StuckPlugin {
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        processed: Arc<Mutex<usize>>,
+    }
+
+    impl PipelinePlugin for StuckPlugin {
+        fn id(&self) -> Uuid {
+            Uuid::nil()
+        }
+        fn process_frame(&self, _: AvFrameRef) {
+            let _ = self.release.lock().unwrap().recv();
+            *self.processed.lock().unwrap() += 1;
+        }
+        fn get_frame(&self) -> Option<AvFrameRef> {
+            None
+        }
+        fn configure_egress(
+            &self,
+            _: ConfigurableEgress,
+        ) -> Result<PipelinePluginConfigurationResult> {
+            bail!("not used")
+        }
+    }
+
+    fn video_frame() -> AvFrameRef {
+        unsafe {
+            let frame = av_frame_alloc();
+            (*frame).width = 1280;
+            (*frame).height = 720;
+            (*frame).format = AVPixelFormat::YUV420P.0 as _;
+            assert_eq!(av_frame_get_buffer(frame, 0), 0);
+            AvFrameRef::new(frame)
+        }
+    }
+
+    #[test]
+    fn live_pipeline_keeps_reading_while_a_worker_is_stuck() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (release_tx, release_rx) = channel();
+        let processed = Arc::new(Mutex::new(0));
+        let variant = VariantStream::Plugin {
+            id: Uuid::nil(),
+            src_index: 0,
+            name: "stuck".to_string(),
+        };
+        let mut builder = PipelineWorkerThreadBuilder::try_from(&variant)
+            .unwrap()
+            .with_pipeline_id(Uuid::nil())
+            .with_handle(runtime.handle().clone())
+            .with_egress(Arc::new(Mutex::new(Vec::new())))
+            .with_overseer(Arc::new(NoOverseer))
+            .with_queue(8, true);
+        builder.set_plugin(Arc::new(StuckPlugin {
+            release: Mutex::new(release_rx),
+            processed: processed.clone(),
+        }));
+        let mut worker = builder.build().unwrap();
+        let queue = worker.sender().unwrap();
+        let thread = worker.run().unwrap();
+
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            let frame = video_frame();
+            for _ in 0..100 {
+                queue
+                    .send(WorkerThreadCommand::EncodeFrame {
+                        frame: frame.clone(),
+                    })
+                    .unwrap();
+            }
+            done_tx.send(queue).unwrap();
+        });
+        let queue = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pipeline thread blocked behind a stuck worker");
+
+        drop(release_tx);
+        drop(queue);
+        thread.join().unwrap();
+        let processed = *processed.lock().unwrap();
+        assert!((8..=9).contains(&processed), "processed {processed}");
+    }
+
+    #[test]
+    fn queue_depth_is_one_video_group_of_frames() {
+        let video = |gop, fps| crate::variant::VideoVariant {
+            gop,
+            fps,
+            ..Default::default()
+        };
+        let encoded = VariantStream::Video(video(50, 25.0));
+        let copied = VariantStream::CopyVideo(video(0, 59.94));
+        assert_eq!(queue_depth(std::slice::from_ref(&encoded)), 50);
+        assert_eq!(queue_depth(&[encoded, copied.clone()]), 60);
+        assert_eq!(queue_depth(&[copied]), 60);
+        assert_eq!(queue_depth(&[]), 1);
+    }
+
+    #[test]
+    fn decoded_frames_report_their_buffer_bytes() {
+        let frame = video_frame();
+        let bytes = WorkerThreadCommand::EncodeFrame { frame }
+            .droppable_bytes()
+            .unwrap();
+        assert!(bytes >= 1280 * 720 * 3 / 2, "{bytes}");
     }
 }

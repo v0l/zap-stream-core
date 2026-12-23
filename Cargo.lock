@@ -7217,6 +7217,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "srt-tokio",
+ "sysinfo",
  "tempfile",
  "tiny-skia",
  "tokio",

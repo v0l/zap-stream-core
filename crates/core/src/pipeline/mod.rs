@@ -11,6 +11,7 @@ mod runner;
 
 pub use runner::*;
 
+pub(crate) mod work_queue;
 pub(crate) mod worker;
 
 mod config;

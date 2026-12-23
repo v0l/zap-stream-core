@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, stdout};
 use std::ops::Sub;
 use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,7 +20,8 @@ use crate::ingress::{ConnectionInfo, IngressInfo, IngressStream};
 #[cfg(feature = "egress-hls")]
 use crate::mux::HlsMuxer;
 use crate::overseer::{Overseer, StatsType};
-use crate::pipeline::worker::{PipelineWorkerThreadBuilder, WorkerThreadCommand};
+use crate::pipeline::work_queue::WorkSender;
+use crate::pipeline::worker::{PipelineWorkerThreadBuilder, WorkerThreadCommand, queue_depth};
 use crate::pipeline::{ConfigurableEgress, PipelineConfig, PipelinePluginConfigurationResult};
 use crate::reorder::FrameReorderBuffer;
 use crate::variant::VariantStream;
@@ -79,7 +79,9 @@ pub struct PipelineRunner {
     decoder: Decoder,
 
     /// Channels for sending work to each thread by variant id
-    worker_channels: HashMap<Uuid, SyncSender<WorkerThreadCommand>>,
+    worker_channels: HashMap<Uuid, WorkSender<WorkerThreadCommand>>,
+
+    live: bool,
 
     /// All configured egress'
     egress: Arc<Mutex<Vec<Box<dyn Egress>>>>,
@@ -144,6 +146,7 @@ impl PipelineRunner {
         command: Option<UnboundedReceiver<PipelineCommand>>,
     ) -> Result<Self> {
         const DEFAULT_THUMB_INTERVAL: u64 = 1000 * 60 * 5;
+        let live = url.is_none();
         Ok(Self {
             handle,
             out_dir,
@@ -168,6 +171,7 @@ impl PipelineRunner {
             frame_reorder_buffers: Default::default(),
             pts_offsets: Default::default(),
             did_flush: false,
+            live,
         })
     }
 
@@ -371,9 +375,6 @@ impl PipelineRunner {
             bail!("No worker channel setup for variant: {}", variant);
         };
 
-        // Use blocking send() on bounded channel - this provides natural backpressure
-        // When worker queue is full, this blocks the pipeline thread, which prevents
-        // reading more packets from demuxer, creating backpressure on RTMP ingress
         q.send(job)
             .map_err(|e| anyhow!("Error sending work: {}", e))?;
         Ok(())
@@ -765,11 +766,13 @@ impl PipelineRunner {
     fn setup_encoders(&mut self, cfg: &PipelineConfig) -> Result<()> {
         // setup worker thread for each variant
         let mut workers = HashMap::new();
+        let depth = queue_depth(&cfg.variants);
         for var in &cfg.variants {
             let mut w = PipelineWorkerThreadBuilder::try_from(var)?
                 .with_egress(self.egress.clone())
                 .with_handle(self.handle.clone())
                 .with_overseer(self.overseer.clone())
+                .with_queue(depth, self.live)
                 .with_pipeline_id(self.connection.id);
             // attach the plugin
             match var {

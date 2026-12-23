@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-rs-raw"]
-pipeline = ["ffmpeg"]
+pipeline = ["ffmpeg", "dep:sysinfo"]
 ingress-srt = ["dep:srt-tokio"]
 ingress-rtmp = ["dep:rml_rtmp", "dep:xflv", "dep:bytes"]
 ingress-test = []
@@ -46,6 +46,7 @@ ringbuf = "0.4"
 libc = "0.2"
 tracing-appender = "0.2"
 prometheus = "0.14"
+sysinfo = { version = "0.36", default-features = false, features = ["system"], optional = true }
 
 # hls
 m3u8-rs = { workspace = true, optional = true }
