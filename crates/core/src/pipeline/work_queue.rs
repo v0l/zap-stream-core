@@ -106,7 +106,6 @@ impl<T: QueueItem> WorkSender<T> {
         }
         self.dropped.set(self.dropped.get() + 1);
     }
-
 }
 
 impl<T> WorkSender<T> {
