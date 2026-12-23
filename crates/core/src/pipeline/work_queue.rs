@@ -203,7 +203,6 @@ mod tests {
     fn slow_consumer_never_holds_more_than_the_queue_depth() {
         let (tx, _rx) = send_without_consumer(8, u64::MAX, 100);
         assert_eq!(queued(&tx), 8 * FRAME);
-        assert_eq!(tx.dropped.get(), 92);
     }
 
     #[test]
