@@ -299,6 +299,9 @@ fn split_forward_target(target: &str) -> Result<(String, String)> {
     let Some((path, key)) = tmp_path.rsplit_once("/") else {
         bail!("Invalid stream url");
     };
+    if key.is_empty() {
+        bail!("Invalid stream url");
+    }
     url.set_path(path);
     Ok((url.to_string(), key.to_string()))
 }
@@ -2335,6 +2338,12 @@ mod tests {
     fn split_forward_target_rejects_missing_path() {
         assert!(split_forward_target("rtmp://host").is_err());
         assert!(split_forward_target("not a url").is_err());
+    }
+
+    #[test]
+    fn split_forward_target_rejects_empty_stream_key() {
+        assert!(split_forward_target("rtmp://host/app/").is_err());
+        assert!(split_forward_target("rtmp://host/").is_err());
     }
 
     #[test]
