@@ -5,8 +5,8 @@ use crate::mux::{HlsMuxer, SegmentType};
 use crate::variant::{AudioVariant, VariantStream, VideoVariant};
 use anyhow::{Context, Result};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
-    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_PROFILE_H264_MAIN, AVMediaType, AVPixelFormat,
-    AVRational, AVSampleFormat, av_q2d,
+    AV_CODEC_FLAG_GLOBAL_HEADER, AV_NOPTS_VALUE, AV_PROFILE_H264_MAIN, AVMediaType, AVPictureType,
+    AVPixelFormat, AVRational, AVSampleFormat, av_q2d,
 };
 use ffmpeg_rs_raw::{Demuxer, Encoder};
 use m3u8_rs::{MediaSegmentType, parse_media_playlist};
@@ -85,6 +85,7 @@ struct TestStreamSpec {
     audio_bitrate: u64,
     constrain_rate: bool,
     realtime: bool,
+    rtmp_timing: bool,
 }
 
 impl Default for TestStreamSpec {
@@ -96,6 +97,7 @@ impl Default for TestStreamSpec {
             audio_bitrate: 128_000,
             constrain_rate: false,
             realtime: false,
+            rtmp_timing: false,
         }
     }
 }
@@ -215,40 +217,59 @@ impl HlsTimingTester {
             ..Default::default()
         }
         .resolved_level();
-        let mut video_encoder = unsafe {
-            let mut encoder = Encoder::new_with_name("libx264")?
-                .with_stream_index(0)
-                .with_framerate(VIDEO_FPS)?
-                .with_bitrate(video_bitrate as i64)
-                .with_pix_fmt(AVPixelFormat::YUV420P)
-                .with_width(video_width as _)
-                .with_height(video_height as _)
-                .with_level(video_level as _)
-                .with_profile(AV_PROFILE_H264_MAIN)
-                .with_options(|ctx| {
-                    (*ctx).gop_size = keyframe_interval as _;
-                    (*ctx).keyint_min = keyframe_interval as _;
-                    (*ctx).max_b_frames = 3;
+        let production_video = VideoVariant {
+            width: video_width,
+            height: video_height,
+            fps: 1000.0 / 33.0,
+            bitrate: video_bitrate,
+            codec: "h264".to_string(),
+            preset: Some("veryfast".to_string()),
+            tune: Some("zerolatency".to_string()),
+            profile: AV_PROFILE_H264_MAIN as u32,
+            level: video_level,
+            gop: 60,
+            pixel_format: "yuv420p".to_string(),
+            max_b_frames: 3,
+            ..Default::default()
+        };
+        let mut video_encoder = if spec.rtmp_timing {
+            production_video.create_encoder(need_global_header)?
+        } else {
+            unsafe {
+                let mut encoder = Encoder::new_with_name("libx264")?
+                    .with_stream_index(0)
+                    .with_framerate(VIDEO_FPS)?
+                    .with_bitrate(video_bitrate as i64)
+                    .with_pix_fmt(AVPixelFormat::YUV420P)
+                    .with_width(video_width as _)
+                    .with_height(video_height as _)
+                    .with_level(video_level as _)
+                    .with_profile(AV_PROFILE_H264_MAIN)
+                    .with_options(|ctx| {
+                        (*ctx).gop_size = keyframe_interval as _;
+                        (*ctx).keyint_min = keyframe_interval as _;
+                        (*ctx).max_b_frames = 3;
 
-                    if need_global_header {
-                        (*ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-                    }
-                });
+                        if need_global_header {
+                            (*ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+                        }
+                    });
 
-            let mut opts = HashMap::new();
-            opts.insert("preset".to_string(), "veryfast".to_string());
-            opts.insert("tune".to_string(), "zerolatency".to_string());
-            if spec.constrain_rate {
-                opts.insert(
-                    "x264-params".to_string(),
-                    format!(
-                        "vbv-maxrate={}:vbv-bufsize={}",
-                        video_bitrate / 1000,
-                        video_bitrate / 1000
-                    ),
-                );
+                let mut opts = HashMap::new();
+                opts.insert("preset".to_string(), "veryfast".to_string());
+                opts.insert("tune".to_string(), "zerolatency".to_string());
+                if spec.constrain_rate {
+                    opts.insert(
+                        "x264-params".to_string(),
+                        format!(
+                            "vbv-maxrate={}:vbv-bufsize={}",
+                            video_bitrate / 1000,
+                            video_bitrate / 1000
+                        ),
+                    );
+                }
+                encoder.open(Some(opts))?
             }
-            encoder.open(Some(opts))?
         };
 
         // Create audio encoder
@@ -362,10 +383,20 @@ impl HlsTimingTester {
                 )?;
 
                 let frame = frame_gen.next()?;
-                let Some(frame) = frame else {
+                let Some(mut frame) = frame else {
                     tracing::warn!("FrameGenerator returned null frame unexpectedly");
                     break;
                 };
+                if spec.rtmp_timing && frame.sample_rate == 0 {
+                    let ms = (video_frames_generated as f64 * 1000.0 / 30.0).round() as i64;
+                    frame.pts = ms * 90;
+                    frame.duration = 33 * 90;
+                    frame.pict_type = if video_frames_generated % 60 == 0 {
+                        AVPictureType::I
+                    } else {
+                        AVPictureType::NONE
+                    };
+                }
 
                 // Determine if this is audio or video frame and encode accordingly
                 if frame.sample_rate > 0 {
@@ -972,6 +1003,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rtmp_timed_frames_stay_evenly_spaced_across_parts() {
+        let temp_dir = tempdir().unwrap();
+        let tester = HlsTimingTester::new(0.2, 1.0, 0.5);
+        let production_b_frames = 3;
+        for (segment_type, ext) in [(SegmentType::FMP4, "m4s"), (SegmentType::MPEGTS, "ts")] {
+            let out = temp_dir.path().join(ext);
+            let spec = TestStreamSpec {
+                rtmp_timing: true,
+                width: 320,
+                height: 240,
+                ..Default::default()
+            };
+            tester
+                .generate_test_stream_with(&out, 8.0, segment_type, spec)
+                .expect("generation failed");
+
+            let mut pts = video_pts(&out, ext);
+            pts.sort_unstable();
+            assert!(pts.len() > 150, "{ext}: only {} video frames", pts.len());
+            pts.truncate(pts.len() - (production_b_frames + 1));
+            let rtmp_tick = 90;
+            let evenly_spaced = 33 * 90 - rtmp_tick..=34 * 90 + rtmp_tick;
+            let uneven: Vec<_> = pts
+                .windows(2)
+                .filter(|w| !evenly_spaced.contains(&(w[1] - w[0])))
+                .map(|w| (w[0], w[1] - w[0]))
+                .collect();
+            assert!(uneven.is_empty(), "{ext}: (pts, delta) {uneven:?}");
+        }
+    }
+
+    fn video_pts(dir: &Path, ext: &str) -> Vec<i64> {
+        let mut pts = Vec::new();
+        for variant in fs::read_dir(dir).unwrap().flatten() {
+            let variant = variant.path();
+            if !variant.is_dir() {
+                continue;
+            }
+            let mut data = fs::read(variant.join("init.mp4")).unwrap_or_default();
+            for idx in 1.. {
+                let Ok(segment) = fs::read(variant.join(format!("{idx}.{ext}"))) else {
+                    break;
+                };
+                data.extend(segment);
+            }
+            let mut demuxer = Demuxer::new_custom_io(std::io::Cursor::new(data), None).unwrap();
+            unsafe {
+                demuxer.probe_input().unwrap();
+                while let Ok((Some(pkt), stream)) = demuxer.get_packet() {
+                    if (*(*stream).codecpar).codec_type == AVMediaType::VIDEO {
+                        pts.push(pkt.pts);
+                    }
+                }
+            }
+        }
+        pts
+    }
+
     /// Verify that fMP4 output produces a proper CMAF layout:
     /// - a master playlist with an EXT-X-MEDIA audio rendition group
     /// - a video variant that references the audio group (and carries no audio itself)
@@ -1091,6 +1181,7 @@ mod tests {
             audio_bitrate: 128_000,
             constrain_rate: true,
             realtime: false,
+            rtmp_timing: false,
         };
         let (_muxer, out_dir) = tester
             .generate_test_stream_with(temp_dir.path(), 20.0, SegmentType::FMP4, spec)
@@ -1159,6 +1250,7 @@ mod tests {
                 audio_bitrate: 128_000,
                 constrain_rate: true,
                 realtime: true,
+                rtmp_timing: false,
             }
         } else {
             TestStreamSpec::default()

@@ -3,9 +3,9 @@ use crate::ingress::IngressStream;
 use crate::map_codec_id;
 use anyhow::{Result, bail};
 use ffmpeg_rs_raw::ffmpeg_sys_the_third::{
-    AV_CODEC_FLAG_GLOBAL_HEADER, AV_CODEC_FLAG_LOW_DELAY, AVColorRange, AVColorSpace, AVPixelFormat,
-    AVRational, av_color_range_from_name, av_color_space_from_name, av_get_pix_fmt, av_q2d,
-    avcodec_find_encoder,
+    AV_CODEC_FLAG_FRAME_DURATION, AV_CODEC_FLAG_GLOBAL_HEADER, AV_CODEC_FLAG_LOW_DELAY,
+    AVColorRange, AVColorSpace, AVPixelFormat, AVRational, av_color_range_from_name,
+    av_color_space_from_name, av_get_pix_fmt, av_q2d, avcodec_find_encoder,
 };
 use ffmpeg_rs_raw::{Encoder, cstr, free_cstr, get_ffmpeg_error_msg, rstr};
 use serde::{Deserialize, Serialize};
@@ -291,6 +291,7 @@ impl VideoVariant {
                     if need_global_header {
                         (*ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
                     }
+                    (*ctx).flags |= AV_CODEC_FLAG_FRAME_DURATION as i32;
                     // force timebase 90k tbn
                     (*ctx).time_base = AVRational {
                         num: 1,
