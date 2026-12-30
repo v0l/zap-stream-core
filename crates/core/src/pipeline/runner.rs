@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, stdout};
 use std::ops::Sub;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::egress::hls::HLS_EGRESS_PATH;
 #[cfg(feature = "egress-moq")]
 use crate::egress::moq::MoqEgress;
+use crate::containment::{ContainedReader, contain_panic};
 use crate::egress::muxer_egress::MuxerEgress;
 use crate::egress::{
     Egress, EgressType, EncoderOrSourceStream, EncoderVariant, EncoderVariantGroup,
@@ -154,7 +155,7 @@ impl PipelineRunner {
             endpoint_config,
             connection,
             config: Default::default(),
-            demuxer: Demuxer::new_custom_io(recv, url)?,
+            demuxer: Demuxer::new_custom_io(ContainedReader::new(recv), url)?,
             decoder: Decoder::new(),
             worker_channels: Default::default(),
             last_stats: Instant::now(),
@@ -496,11 +497,27 @@ impl PipelineRunner {
         self.did_flush = true;
         self.state = RunnerState::Shutdown;
 
+        if let Err(e) = contain_panic("pipeline flush", || {
+            self.flush_outputs();
+            Ok(())
+        }) {
+            error!("Failed to flush stream {}: {e}", self.connection.id);
+        }
+        let ended = contain_panic("stream end", || {
+            self.handle
+                .block_on(self.overseer.on_end(&self.connection.id))
+        });
+        if let Err(e) = ended {
+            error!("Failed to end stream: {e}");
+        }
+    }
+
+    fn flush_outputs(&mut self) {
         // Flush the decoder first: with B-frames the decoder holds several frames of
         // delay which would otherwise be dropped at EOF. This pushes the remaining
         // frames through the reorder buffers / worker channels below.
         if self.config.is_some()
-            && let Err(e) = self.transcode_pkt(None)
+            && let Err(e) = contain_panic("decoder flush", || self.transcode_pkt(None))
         {
             warn!("Failed to flush decoder: {}", e);
         }
@@ -548,9 +565,9 @@ impl PipelineRunner {
         {
             let mut results = vec![];
             {
-                let mut egress = self.egress.lock().expect("egress lock");
+                let mut egress = self.egress.lock().unwrap_or_else(PoisonError::into_inner);
                 for eg in egress.iter_mut() {
-                    match eg.reset() {
+                    match contain_panic("egress reset", || eg.reset()) {
                         Ok(r) => results.push(r),
                         Err(e) => warn!("Failed to reset egress on shutdown: {}", e),
                     }
@@ -567,11 +584,6 @@ impl PipelineRunner {
                 }
             });
         }
-        self.handle.block_on(async {
-            if let Err(e) = self.overseer.on_end(&self.connection.id).await {
-                error!("Failed to end stream: {e}");
-            }
-        })
     }
 
     pub fn run(&mut self) {
@@ -598,7 +610,7 @@ impl PipelineRunner {
             info!("Pipeline run starting");
             loop {
                 unsafe {
-                    match self.once() {
+                    match contain_panic("pipeline", || self.once()) {
                         Ok(c) => {
                             if !c {
                                 // let drop handle flush

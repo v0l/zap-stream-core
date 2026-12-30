@@ -5,6 +5,8 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 
+#[cfg(feature = "pipeline")]
+mod containment;
 #[cfg(feature = "ffmpeg")]
 pub mod egress;
 #[cfg(feature = "ffmpeg")]

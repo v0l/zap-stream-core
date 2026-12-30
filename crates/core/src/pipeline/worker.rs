@@ -144,7 +144,10 @@ impl PipelineWorkerThread {
     }
 
     fn egress_packets(&self, packets: Vec<AvPacketRef>) -> Result<()> {
-        let mut egress = self.egress.lock().expect("egress lock poisoned");
+        let mut egress = self
+            .egress
+            .lock()
+            .map_err(|_| anyhow!("another worker of this stream panicked in its egress"))?;
         let mut results = vec![];
         let var_id = self.variant.id();
         for pkt in packets {
@@ -600,52 +603,11 @@ impl TryFrom<&VariantStream> for PipelineWorkerThreadBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingress::{ConnectionInfo, IngressInfo};
-    use crate::overseer::{ConnectResult, StatsType};
-    use crate::pipeline::{ConfigurableEgress, PipelineConfig, PipelinePluginConfigurationResult};
-    use async_trait::async_trait;
+    use crate::overseer::test_overseer::TestOverseer;
+    use crate::pipeline::{ConfigurableEgress, PipelinePluginConfigurationResult};
     use ffmpeg_rs_raw::ffmpeg_sys_the_third::{av_frame_alloc, av_frame_get_buffer};
     use std::sync::mpsc::channel;
     use std::time::Duration;
-
-    struct NoOverseer;
-
-    #[async_trait]
-    impl Overseer for NoOverseer {
-        async fn check_streams(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn connect(&self, _: &ConnectionInfo) -> Result<ConnectResult> {
-            bail!("not used")
-        }
-        async fn start_stream(
-            &self,
-            _: &ConnectionInfo,
-            _: &IngressInfo,
-        ) -> Result<PipelineConfig> {
-            bail!("not used")
-        }
-        async fn on_segments(
-            &self,
-            _: &Uuid,
-            _: &Vec<crate::egress::EgressSegment>,
-            _: &Vec<crate::egress::EgressSegment>,
-        ) -> Result<()> {
-            Ok(())
-        }
-        async fn on_thumbnail(&self, _: &Uuid, _: usize, _: usize, _: &PathBuf) -> Result<()> {
-            Ok(())
-        }
-        async fn on_end(&self, _: &Uuid) -> Result<()> {
-            Ok(())
-        }
-        async fn on_update(&self, _: &Uuid) -> Result<()> {
-            Ok(())
-        }
-        async fn on_stats(&self, _: &Uuid, _: StatsType) -> Result<()> {
-            Ok(())
-        }
-    }
 
     struct StuckPlugin {
         release: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -697,7 +659,7 @@ mod tests {
             .with_pipeline_id(Uuid::nil())
             .with_handle(runtime.handle().clone())
             .with_egress(Arc::new(Mutex::new(Vec::new())))
-            .with_overseer(Arc::new(NoOverseer))
+            .with_overseer(Arc::new(TestOverseer::default()))
             .with_queue(8, true);
         builder.set_plugin(Arc::new(StuckPlugin {
             release: Mutex::new(release_rx),

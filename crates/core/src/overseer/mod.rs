@@ -8,6 +8,9 @@ use async_trait::async_trait;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[cfg(test)]
+pub(crate) mod test_overseer;
+
 #[derive(Debug)]
 pub enum StatsType {
     Ingress(EndpointStats),

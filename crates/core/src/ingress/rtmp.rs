@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use rml_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
 use rml_rtmp::sessions::{
-    ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+    ServerSession, ServerSessionConfig, ServerSessionError, ServerSessionEvent, ServerSessionResult,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -46,6 +46,7 @@ struct RtmpClient {
     msg_queue: VecDeque<ServerSessionResult>,
     pub published_stream: Option<RtmpPublishedStream>,
     muxer: FlvMuxer,
+    failed: bool,
     tx: UnboundedSender<PipelineCommand>,
     // Handler to accept/deny publish requests
     publish_handler: Option<Box<dyn FnMut(&str, &str) -> (bool, Option<String>) + Send + 'static>>,
@@ -73,6 +74,7 @@ impl RtmpClient {
             published_stream: None,
             publish_handler: None,
             muxer: FlvMuxer::new(),
+            failed: false,
             tx,
         })
     }
@@ -304,12 +306,16 @@ impl RtmpClient {
 impl Read for RtmpClient {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // Block until we have enough data to fill the buffer
-        while self.buffer.buf.len() < buf.len() {
+        while !self.failed && self.buffer.buf.len() < buf.len() {
             match self.read_data() {
                 Ok(Some(r_len)) if r_len == 0 => return Ok(self.buffer.read_buffered(buf)),
                 Ok(Some(r_len)) => {
                     if let Err(e) = self.process_socket_buf(r_len) {
                         error!("Error processing bytes: {}", e);
+                        self.failed = matches!(
+                            e.downcast_ref(),
+                            Some(ServerSessionError::ChunkDeserializationError(_))
+                        );
                         // return any remaining buffered data before signalling EOF
                         return Ok(self.buffer.read_buffered(buf));
                     }
@@ -324,6 +330,7 @@ impl Read for RtmpClient {
                 }
                 Err(e) => {
                     error!("Error reading data: {}", e);
+                    self.failed = true;
                     // return any remaining buffered data before signalling EOF
                     return Ok(self.buffer.read_buffered(buf));
                 }
@@ -485,3 +492,7 @@ fn socket_handler(
     pl.run();
     Ok(())
 }
+
+#[cfg(all(test, feature = "egress-hls"))]
+#[path = "test_rtmp.rs"]
+mod tests;
