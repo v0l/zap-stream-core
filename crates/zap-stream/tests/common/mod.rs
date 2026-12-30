@@ -58,29 +58,21 @@ impl Fake {
 
 type Reply = (StatusCode, Json<Value>);
 
-pub struct TestDb {
-    pub name: String,
-    pub pool: sqlx::MySqlPool,
+pub struct TestDb(zap_stream_test_db::TestDb);
+
+impl std::ops::Deref for TestDb {
+    type Target = zap_stream_test_db::TestDb;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl TestDb {
     pub async fn new() -> Self {
-        let base = std::env::var("TEST_DATABASE_URL")
-            .unwrap_or_else(|_| "mysql://root:test@127.0.0.1:33907/".to_string());
-        let admin = sqlx::MySqlPool::connect(&base).await.unwrap();
-        let name = format!("zsg_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("create database {name}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let pool = sqlx::MySqlPool::connect(&format!("{base}{name}"))
-            .await
-            .unwrap();
-        zap_stream_db::ZapStreamDb::from_pool(pool.clone())
-            .migrate()
-            .await
-            .unwrap();
-        Self { name, pool }
+        let test = Self(zap_stream_test_db::TestDb::new().await);
+        test.db().migrate().await.unwrap();
+        test
     }
 
     pub fn db(&self) -> zap_stream_db::ZapStreamDb {
@@ -110,28 +102,6 @@ impl TestDb {
         .execute(&self.pool)
         .await
         .unwrap();
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let name = self.name.clone();
-        let base = std::env::var("TEST_DATABASE_URL")
-            .unwrap_or_else(|_| "mysql://root:test@127.0.0.1:33907/".to_string());
-        let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                if let Ok(admin) = sqlx::MySqlPool::connect(&base).await {
-                    let _ = sqlx::query(&format!("drop database {name}"))
-                        .execute(&admin)
-                        .await;
-                }
-            });
-        })
-        .join();
     }
 }
 

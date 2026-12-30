@@ -7167,6 +7167,7 @@ dependencies = [
  "zap-stream-core",
  "zap-stream-core-nostr",
  "zap-stream-db",
+ "zap-stream-test-db",
 ]
 
 [[package]]
@@ -7253,13 +7254,12 @@ name = "zap-stream-db"
 version = "0.1.1"
 dependencies = [
  "anyhow",
- "bollard",
  "chrono",
- "futures-util",
  "rand 0.9.2",
  "sqlx",
  "tokio",
  "uuid",
+ "zap-stream-test-db",
 ]
 
 [[package]]
@@ -7291,6 +7291,19 @@ dependencies = [
  "zap-stream-api-common",
  "zap-stream-core",
  "zap-stream-db",
+]
+
+[[package]]
+name = "zap-stream-test-db"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "bollard",
+ "futures-util",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

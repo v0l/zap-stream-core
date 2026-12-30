@@ -20,5 +20,4 @@ sqlx = { version = "0.8.1", features = ["runtime-tokio", "migrate", "mysql", "ch
 [dev-dependencies]
 tokio.workspace = true
 chrono.workspace = true
-bollard = "0.17"
-futures-util = "0.3"
+zap-stream-test-db = { path = "../test-db" }
