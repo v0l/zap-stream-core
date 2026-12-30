@@ -1,0 +1,16 @@
+[package]
+name = "zap-stream-test-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid.workspace = true
+sqlx = { version = "0.8.1", features = ["runtime-tokio", "mysql"] }
+bollard = "0.17"
+futures-util = "0.3"
+tempfile = "3.8.1"
