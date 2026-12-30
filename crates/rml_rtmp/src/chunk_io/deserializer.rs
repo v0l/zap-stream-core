@@ -1,6 +1,6 @@
 use super::chunk_header::{ChunkHeader, ChunkHeaderFormat};
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use chunk_io::ChunkDeserializationError;
 use messages::MessagePayload;
 use std::cmp::min;
@@ -10,6 +10,8 @@ use std::mem;
 
 const INITIAL_MAX_CHUNK_SIZE: usize = 128;
 const MAX_INITIAL_TIMESTAMP: u32 = 16777215;
+const MAX_MESSAGE_LENGTH: usize = 0xff_ffff;
+const ABORT_MESSAGE_TYPE_ID: u8 = 2;
 
 /// Allows deserializing bytes representing RTMP chunks into RTMP message payloads.
 ///
@@ -22,7 +24,8 @@ pub struct ChunkDeserializer {
     current_header: ChunkHeader,
     current_stage: ParseStage,
     current_payload: MessagePayload,
-    current_payload_data: BytesMut,
+    unfinished_payloads: HashMap<u32, BytesMut>,
+    unfinished_bytes: usize,
     buffer: BytesMut,
     previous_headers: HashMap<u32, ChunkHeader>,
 }
@@ -62,7 +65,8 @@ impl ChunkDeserializer {
             buffer: BytesMut::with_capacity(4096),
             previous_headers: HashMap::new(),
             current_payload: MessagePayload::new(),
-            current_payload_data: BytesMut::new(),
+            unfinished_payloads: HashMap::new(),
+            unfinished_bytes: 0,
         }
     }
 
@@ -231,7 +235,7 @@ impl ChunkDeserializer {
             // across multiple chunks.  We need to be careful *NOT* to apply the delta to each
             // type 3 chunk that's trying to serve a single message, otherwise timestamps will
             // get out of control.
-            if self.current_payload_data.len() == 0 {
+            if self.starts_message() {
                 // Since we don't have any payload data yet, that means this is the first
                 // chunk of the message.  As it's the first chunk this is the only time we should
                 // apply the previous header's delta to the timestamp
@@ -287,6 +291,14 @@ impl ChunkDeserializer {
             length = cursor.read_u24::<BigEndian>()?;
         }
 
+        let csid = self.current_header.chunk_stream_id;
+        let previous_length = self
+            .previous_headers
+            .get(&csid)
+            .map_or(self.current_header.message_length, |h| h.message_length);
+        if previous_length != length {
+            self.take_unfinished_payload(csid);
+        }
         self.current_header.message_length = length;
         self.current_stage = ParseStage::MessageTypeId;
         Ok(ParseStageResult::Success)
@@ -352,26 +364,36 @@ impl ChunkDeserializer {
         // If the type 3 chunk is not the first chunk of a message, we just ignore it's extended timestamp because the timestamp of this message was already deserialized.
         if self.current_header_format == ChunkHeaderFormat::Full {
             self.current_header.timestamp.set(timestamp);
-        } else if self.current_payload_data.len() == 0 {
+        } else if self.starts_message() {
             // Since we already added the MAX_INITIAL_TIMESTAMP to the timestamp, only add the delta difference
             self.current_header.timestamp =
-                self.current_header.timestamp + (timestamp - MAX_INITIAL_TIMESTAMP);
+                self.current_header.timestamp + timestamp.wrapping_sub(MAX_INITIAL_TIMESTAMP);
         }
 
         self.current_stage = ParseStage::MessagePayload;
         Ok(ParseStageResult::Success)
     }
 
+    fn starts_message(&self) -> bool {
+        !self
+            .unfinished_payloads
+            .contains_key(&self.current_header.chunk_stream_id)
+    }
+
+    fn take_unfinished_payload(&mut self, csid: u32) -> BytesMut {
+        let payload = self.unfinished_payloads.remove(&csid).unwrap_or_default();
+        self.unfinished_bytes -= payload.len();
+        payload
+    }
+
     fn get_message_data(
         &mut self,
         message_to_return: &mut Option<MessagePayload>,
     ) -> Result<ParseStageResult, ChunkDeserializationError> {
-        let mut length = self.current_header.message_length as usize;
-        let current_payload_length = self.current_payload_data.len();
-        let remaining_bytes = length - current_payload_length;
-        if length > self.max_chunk_size as usize {
-            length = min(remaining_bytes, self.max_chunk_size as usize);
-        }
+        let csid = self.current_header.chunk_stream_id;
+        let message_length = self.current_header.message_length as usize;
+        let received = self.unfinished_payloads.get(&csid).map_or(0, BytesMut::len);
+        let length = min(message_length - received, self.max_chunk_size);
 
         if self.buffer.len() < length {
             return Ok(ParseStageResult::NotEnoughBytes);
@@ -381,23 +403,31 @@ impl ChunkDeserializer {
         self.current_payload.type_id = self.current_header.message_type_id;
         self.current_payload.message_stream_id = self.current_header.message_stream_id;
 
-        // Make sure the we have enough capacity for the whole message data.  This
-        // helps with performance when there are smaller chunk sizes.
-        if remaining_bytes > self.current_payload_data.remaining_mut() {
-            let capacity_needed = remaining_bytes - self.current_payload_data.remaining_mut();
-            self.current_payload_data.reserve(capacity_needed);
-        }
-
-        let bytes = self.buffer.split_to(length as usize);
-        self.current_payload_data.extend_from_slice(&bytes[..]);
+        let bytes = self.buffer.split_to(length);
+        let mut payload_data = self.take_unfinished_payload(csid);
+        payload_data.extend_from_slice(&bytes[..]);
 
         // Check if this completes the message
-        if self.current_payload_data.len() == self.current_header.message_length as usize {
-            let data = mem::replace(&mut self.current_payload_data, BytesMut::new());
-            self.current_payload.data = data.freeze();
+        if payload_data.len() == message_length {
+            if self.current_header.message_type_id == ABORT_MESSAGE_TYPE_ID {
+                if let Ok(aborted) = Cursor::new(&payload_data).read_u32::<BigEndian>() {
+                    self.take_unfinished_payload(aborted);
+                }
+            }
+            self.current_payload.data = payload_data.freeze();
 
             let payload = mem::replace(&mut self.current_payload, MessagePayload::new());
             *message_to_return = Some(payload)
+        } else if !payload_data.is_empty() {
+            let unfinished = self.unfinished_bytes + payload_data.len();
+            if unfinished > MAX_MESSAGE_LENGTH {
+                return Err(ChunkDeserializationError::TooMuchUnfinishedPayload {
+                    unfinished,
+                    limit: MAX_MESSAGE_LENGTH,
+                });
+            }
+            self.unfinished_bytes = unfinished;
+            self.unfinished_payloads.insert(csid, payload_data);
         }
 
         // This completes the current chunk, so cycle the header into the map and start a new one

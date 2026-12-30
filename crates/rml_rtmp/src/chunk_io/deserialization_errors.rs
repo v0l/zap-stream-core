@@ -20,6 +20,9 @@ pub enum ChunkDeserializationError {
     #[error("Requested an invalid max chunk size of {chunk_size}.  The largest chunk size possible is 2147483647")]
     InvalidMaxChunkSize { chunk_size: usize },
 
+    #[error("Unfinished messages hold {unfinished} bytes, more than the {limit} bytes of the largest RTMP message")]
+    TooMuchUnfinishedPayload { unfinished: usize, limit: usize },
+
     /// An I/O error occurred while reading the input buffer
     #[error("{0}")]
     Io(#[from] io::Error),
