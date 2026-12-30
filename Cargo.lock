@@ -7120,7 +7120,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7172,7 +7172,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-api-common"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7191,7 +7191,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7233,7 +7233,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-core-nostr"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -7251,7 +7251,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-db"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7264,7 +7264,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-external"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7295,7 +7295,7 @@ dependencies = [
 
 [[package]]
 name = "zap-stream-test-db"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bollard",
