@@ -5,7 +5,7 @@ ARG CARGO_FEATURES=""
 RUN apt update && \
     apt install -y protobuf-compiler
 COPY . .
-RUN cargo install --path ./crates/zap-stream-external --root /app/build ${CARGO_FEATURES}
+RUN cargo install --locked --path ./crates/zap-stream-external --root /app/build ${CARGO_FEATURES}
 
 FROM debian:trixie-slim
 WORKDIR /app

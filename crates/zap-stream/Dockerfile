@@ -21,11 +21,11 @@ COPY --from=planner /app/src/recipe.json recipe.json
 # shadow the cooked artifacts and defeat layer caching on CI.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=shared \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release -p zap-stream --recipe-path recipe.json ${CARGO_FEATURES}
+    cargo chef cook --locked --release -p zap-stream --recipe-path recipe.json ${CARGO_FEATURES}
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=shared \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo install --path ./crates/zap-stream --root /app/build ${CARGO_FEATURES}
+    cargo install --locked --path ./crates/zap-stream --root /app/build ${CARGO_FEATURES}
 
 FROM debian:trixie-slim
 WORKDIR /app

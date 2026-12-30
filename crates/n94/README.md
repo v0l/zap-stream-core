@@ -14,7 +14,7 @@ N94 is a streaming broadcaster that:
 
 ```bash
 # install with cargo
-cargo install n94 --git https://github.com/v0l/zap-stream-core
+cargo install --locked n94 --git https://github.com/v0l/zap-stream-core
 
 # or build the project from source
 cargo build --release

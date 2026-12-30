@@ -17,11 +17,11 @@ COPY --from=planner /app/src/recipe.json recipe.json
 # ffmpeg headers which this image doesn't have.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=shared \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release -p n94-bridge --recipe-path recipe.json
+    cargo chef cook --locked --release -p n94-bridge --recipe-path recipe.json
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=shared \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo install --path ./crates/n94-bridge --root /app/build
+    cargo install --locked --path ./crates/n94-bridge --root /app/build
 
 FROM rust:trixie
 WORKDIR /app

@@ -39,7 +39,7 @@ chown zap-stream:zap-stream /usr/share/zap-stream
 ## Install `zap-stream`
 
 ```bash
-cargo install zap-stream --git https://github.com/v0l/zap-stream-core --root /usr/local --bin zap-stream
+cargo install --locked zap-stream --git https://github.com/v0l/zap-stream-core --root /usr/local --bin zap-stream
 ```
 
 ### Standalone Install
@@ -50,7 +50,7 @@ the future)
 Install without LND:
 
 ```bash
-cargo install zap-stream --git https://github.com/v0l/zap-stream-core --root /usr/local --no-default-features --features rtmp --bin zap-stream
+cargo install --locked zap-stream --git https://github.com/v0l/zap-stream-core --root /usr/local --no-default-features --features rtmp --bin zap-stream
 ```
 
 Minimal config, copy it to `/usr/share/zap-stream/config.yaml`:

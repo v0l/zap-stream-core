@@ -1,0 +1,19 @@
+name: Check Dockerfiles use Cargo.lock
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  check-locked:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check cargo commands use --locked
+        run: ./scripts/check-locked.sh
