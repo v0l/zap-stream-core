@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::containment::{ContainedReader, contain_panic};
 #[cfg(feature = "egress-hls")]
 use crate::egress::hls::HLS_EGRESS_PATH;
 #[cfg(feature = "egress-moq")]
 use crate::egress::moq::MoqEgress;
-use crate::containment::{ContainedReader, contain_panic};
 use crate::egress::muxer_egress::MuxerEgress;
 use crate::egress::{
     Egress, EgressType, EncoderOrSourceStream, EncoderVariant, EncoderVariantGroup,

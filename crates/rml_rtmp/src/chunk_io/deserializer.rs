@@ -1070,7 +1070,7 @@ mod tests {
         // and therefore need to only write the max chunk amount of the payload in this request
         // and append a type 3 chunk with the rest
         if payload.len() > max_chunk_length {
-            cursor.write(&payload[..max_chunk_length]).unwrap();
+            cursor.write_all(&payload[..max_chunk_length]).unwrap();
 
             let next_chunk = form_type_3_chunk(
                 csid,
@@ -1078,9 +1078,9 @@ mod tests {
                 max_chunk_length,
                 option_extended_timestamp,
             );
-            cursor.write(&next_chunk).unwrap();
+            cursor.write_all(&next_chunk).unwrap();
         } else {
-            cursor.write(payload).unwrap();
+            cursor.write_all(payload).unwrap();
         }
 
         cursor.into_inner()
@@ -1107,7 +1107,7 @@ mod tests {
             cursor.write_u32::<BigEndian>(delta).unwrap();
         }
 
-        cursor.write(payload).unwrap();
+        cursor.write_all(payload).unwrap();
 
         cursor.into_inner()
     }
@@ -1131,7 +1131,7 @@ mod tests {
             cursor.write_u32::<BigEndian>(delta).unwrap();
         }
 
-        cursor.write(payload).unwrap();
+        cursor.write_all(payload).unwrap();
 
         cursor.into_inner()
     }
@@ -1168,7 +1168,7 @@ mod tests {
         // and therefore need to only write the max chunk amount of the payload in this request
         // and append a type 3 chunk with the rest
         if payload.len() > max_chunk_length {
-            cursor.write(&payload[..max_chunk_length]).unwrap();
+            cursor.write_all(&payload[..max_chunk_length]).unwrap();
 
             let next_chunk = form_type_3_chunk(
                 csid,
@@ -1176,9 +1176,9 @@ mod tests {
                 max_chunk_length,
                 option_extended_timestamp,
             );
-            cursor.write(&next_chunk).unwrap();
+            cursor.write_all(&next_chunk).unwrap();
         } else {
-            cursor.write(payload).unwrap();
+            cursor.write_all(payload).unwrap();
         }
 
         cursor.into_inner()
