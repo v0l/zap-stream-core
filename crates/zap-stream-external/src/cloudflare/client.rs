@@ -210,42 +210,6 @@ impl CloudflareClient {
         Ok(())
     }
 
-    /// Update a live input output
-    pub async fn update_live_input_output(
-        &self,
-        uid: &str,
-        output_id: &str,
-        enabled: bool,
-    ) -> Result<ApiResponse<LiveInputOutput>> {
-        let url = format!(
-            "{}/accounts/{}/stream/live_inputs/{}/outputs/{}",
-            self.base_url, self.account_id, uid, output_id
-        );
-
-        let body = serde_json::json!({
-            "enabled": enabled
-        });
-
-        let response = self
-            .http_client
-            .put(&url)
-            .header("Authorization", format!("Bearer {}", self.api_token))
-            .json(&body)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Cloudflare API error {}: {}", status, error_text));
-        }
-
-        Ok(response.json().await?)
-    }
-
     /// Get Video Assets filtered by Live Input UID
     /// This is the correct way to get HLS URLs - they are in the Video Asset, not the Live Input
     pub async fn get_video_assets(
