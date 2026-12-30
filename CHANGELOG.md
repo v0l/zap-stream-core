@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Payment gateway backend: `payments: gateway` takes top ups through a hosted payment gateway, settles them by signed webhook at `/api/v1/gateway/webhook` with idempotent crediting, and reconciles lost webhooks with a poller. Zaps need a separate `zaps:` node backend. See docs/GATEWAY.md.
 - `GET /api/v1/topup` returns an extra `pay_url` field when the gateway backend is used.
 
+### Fixed
+
+- An RTMP publisher that sends audio between the chunks of a video message no longer crashes the server, and a panic in one stream ends only that stream.
+
 ## [0.1.1] - 2026-01-12
 
 ### What’s New
