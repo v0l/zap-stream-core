@@ -106,28 +106,15 @@ impl EventQueue {
     async fn run(self, key: LaneKey, wake: Arc<Notify>) {
         let mut ready = Instant::now();
         loop {
-            let (dropped, replaceable) = {
+            let replaceable = {
                 let mut lanes = self.lanes();
-                let (dropped, replaceable) = match lanes.get_mut(&key) {
-                    Some(lane) => (
-                        lane.drop_stale(ready, self.send_timeout),
-                        lane.pending
-                            .front()
-                            .map(|(_, head)| head.coordinate().is_some()),
-                    ),
-                    None => (0, None),
-                };
+                let head = lanes.get(&key).and_then(|lane| lane.pending.front());
+                let replaceable = head.map(|(_, head)| head.coordinate().is_some());
                 if replaceable.is_none() {
                     lanes.remove(&key);
                 }
-                (dropped, replaceable)
+                replaceable
             };
-            if dropped > 0 {
-                warn!(
-                    "Dropped {dropped} event(s) for {} that waited over {:?}",
-                    key.0, self.send_timeout
-                );
-            }
             let Some(replaceable) = replaceable else {
                 break;
             };
@@ -151,12 +138,28 @@ impl EventQueue {
                 Some(event) if event.is_expired() => {
                     warn!("Dropped expired event {} for {}", event.id, key.0)
                 }
-                Some(event) => self.send(&key.0, &event).await,
+                Some(event) => {
+                    self.send(&key.0, &event).await;
+                    self.drop_stale(&key, ready);
+                }
                 None => {}
             }
         }
         if let Some(limiter) = &self.replacements {
             limiter.retain_recent();
+        }
+    }
+
+    fn drop_stale(&self, key: &LaneKey, ready: Instant) {
+        let dropped = self
+            .lanes()
+            .get_mut(key)
+            .map_or(0, |lane| lane.drop_stale(ready, self.send_timeout));
+        if dropped > 0 {
+            warn!(
+                "Dropped {dropped} event(s) for {} that waited over {:?}",
+                key.0, self.send_timeout
+            );
         }
     }
 
@@ -284,6 +287,23 @@ mod tests {
         }
         assert_eq!(contents(relay.wait_for(2).await), ["start", "end again"]);
         assert!(started.elapsed() >= Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_rate_limit_does_not_drop_events() {
+        let relay = TestRelay::answering().await;
+        let queue = queue(&[&relay], Duration::from_millis(900)).await;
+        let keys = Keys::generate();
+        queue.publish("s", live(&keys, "start")).await;
+        relay.wait_for(1).await;
+        queue.publish("s", live(&keys, "update")).await;
+        queue.publish("s", note(&keys, "a")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        queue.publish("s", note(&keys, "b")).await;
+        assert_eq!(
+            contents(relay.wait_for(4).await),
+            ["start", "update", "a", "b"]
+        );
     }
 
     #[tokio::test]
