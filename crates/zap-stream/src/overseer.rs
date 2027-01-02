@@ -36,6 +36,7 @@ use zap_stream_core::mux::SegmentType;
 use zap_stream_core::overseer::{ConnectResult, Overseer, StatsType};
 use zap_stream_core::pipeline::{PipelineConfig, PipelinePlugin};
 use zap_stream_core_nostr::n94::{N94Publisher, N94Segment, N94StreamInfo};
+use zap_stream_core_nostr::queue::EventQueue;
 use zap_stream_db::{
     IngestEndpoint, Payment, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb,
 };
@@ -136,15 +137,17 @@ impl ZapStreamOverseer {
         };
 
         let segment_length = settings.overseer.segment_length.unwrap_or(2.0);
+        let n53 = N53Publisher::new(stream_manager.clone(), client.clone());
+        let events = n53.events().clone();
         let mut overseer = Self {
             db,
             backends: payments,
-            n53: N53Publisher::new(stream_manager.clone(), client.clone()),
+            n53,
             n94: if settings.overseer.blossom.is_empty() {
                 None
             } else {
                 Some(N94Publisher::new(
-                    client.clone(),
+                    events.clone(),
                     &settings.overseer.blossom,
                     3,
                     segment_length,
@@ -191,7 +194,8 @@ impl ZapStreamOverseer {
                 .tag(Tag::parse(["k", "30311"])?)
                 .tag(Tag::parse(["i", "api:zap-stream"])?);
             info!("Advertising app handler: {}", meta.as_json());
-            client.send_event_builder(app).await?;
+            let app = client.sign_event_builder(app).await?;
+            overseer.n53.publish("app-handler", &app).await;
         }
 
         Ok(overseer)
@@ -207,6 +211,10 @@ impl ZapStreamOverseer {
 
     pub fn stream_manager(&self) -> StreamManager {
         self.stream_manager.clone()
+    }
+
+    pub fn events(&self) -> EventQueue {
+        self.n53.events().clone()
     }
 
     pub fn nostr_client(&self) -> Client {
@@ -283,8 +291,8 @@ impl ZapStreamOverseer {
         pubkey: &Vec<u8>,
     ) -> Result<Event> {
         let ev = self.build_stream_event(stream, pubkey).await?;
-        self.n53.publish(&ev).await?;
-        info!("Published stream event {}", ev.id.to_hex());
+        self.n53.publish(&stream.id, &ev).await;
+        info!("Queued stream event {}", ev.id.to_hex());
         self.mark_event_published(&stream.id).await;
         Ok(ev)
     }
@@ -362,16 +370,12 @@ impl ZapStreamOverseer {
                 None,
             ));
 
-            match self.client.send_event_builder(chat_event).await {
-                Ok(_) => info!(
-                    "Sent low balance notification to stream {} for user {}",
-                    stream.id, user.id
-                ),
-                Err(e) => warn!(
-                    "Failed to send low balance notification to stream {} for user {}: {}",
-                    stream.id, user.id, e
-                ),
-            }
+            let chat_event = self.client.sign_event_builder(chat_event).await?;
+            self.n53.publish(&stream.id, &chat_event).await;
+            info!(
+                "Queued low balance notification to stream {} for user {}",
+                stream.id, user.id
+            );
         }
         Ok(())
     }
@@ -952,15 +956,8 @@ impl Overseer for ZapStreamOverseer {
         stream.event = Some(event.as_json());
         self.db.update_stream(&stream).await?;
 
-        // Best-effort publish of the end event; a failure here must not abort on_end.
-        if let Err(e) = self.n53.publish(&event).await {
-            error!(
-                "Failed to publish stream end event for {}: {}",
-                stream.id, e
-            );
-        } else {
-            info!("Published stream event {}", event.id.to_hex());
-        }
+        self.n53.publish(&stream.id, &event).await;
+        info!("Queued stream event {}", event.id.to_hex());
         // stream ended, stop tracking its publish interval
         self.last_event_publish.write().await.remove(&stream.id);
 
@@ -1285,5 +1282,82 @@ mod tests {
         let segments = vec![create_test_segment(f32::NAN)];
         let (_duration, cost) = get_cost(&endpoint, &segments);
         assert!(cost >= 0, "Cost should be non-negative even with NaN input");
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use serde_json::json;
+    use std::future::Future;
+    use std::time::Duration;
+    use zap_stream_core::ingress::{IngressStream, StreamType};
+    use zap_stream_core_nostr::test_relay::TestRelay;
+    use zap_stream_test_db::TestDb;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    async fn promptly<T>(step: &str, work: impl Future<Output = anyhow::Result<T>>) -> T {
+        tokio::time::timeout(LIMIT, work)
+            .await
+            .unwrap_or_else(|_| panic!("{step} waited on a relay that never answers"))
+            .unwrap_or_else(|e| panic!("{step} failed: {e:#}"))
+    }
+
+    #[tokio::test]
+    async fn silent_relay_does_not_delay_pipeline_start_update_or_end() {
+        let relay = TestRelay::silent().await;
+        let test_db = TestDb::new().await;
+        let out = tempfile::tempdir().unwrap();
+        let settings: Settings = serde_json::from_value(json!({
+            "endpoints": ["rtmp://127.0.0.1:1935"],
+            "endpoints_public_hostname": "localhost",
+            "output_dir": out.path(),
+            "public_url": "http://localhost:8080",
+            "listen_http": "127.0.0.1:0",
+            "overseer": {
+                "database": test_db.url(),
+                "nsec": "0000000000000000000000000000000000000000000000000000000000000001",
+                "relays": [relay.url],
+                "payments": { "gateway": { "url": "http://127.0.0.1:1", "api-key": "k", "webhook-secret": "s" } }
+            }
+        }))
+        .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let overseer = ZapStreamOverseer::from_settings(&settings, shutdown.clone())
+            .await
+            .unwrap();
+        overseer.nostr_client().wait_for_connection(LIMIT).await;
+
+        let db = overseer.database();
+        let uid = db.upsert_user(&[7; 32]).await.unwrap();
+        db.update_user_balance(uid, 100_000_000).await.unwrap();
+        let user = db.get_user(uid).await.unwrap();
+        let connection = ConnectionInfo {
+            id: Uuid::new_v4(),
+            endpoint: "rtmp".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            app_name: "basic".to_string(),
+            key: user.stream_key,
+        };
+        let info = IngressInfo {
+            bitrate: 2_000_000,
+            streams: vec![IngressStream {
+                index: 0,
+                stream_type: StreamType::Video,
+                codec: 27,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                ..Default::default()
+            }],
+        };
+
+        promptly("start", overseer.start_stream(&connection, &info)).await;
+        promptly("update", overseer.on_update(&connection.id)).await;
+        promptly("end", overseer.on_end(&connection.id)).await;
+        relay.wait_for(1).await;
+        shutdown.cancel();
     }
 }

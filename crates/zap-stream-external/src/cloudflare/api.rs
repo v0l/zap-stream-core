@@ -30,6 +30,7 @@ use zap_stream::stream_manager::StreamManager;
 use zap_stream_api_common::*;
 use zap_stream_core::forward_target::{redact_target, validate_target_resolved};
 use zap_stream_core::ingress::ConnectionInfo;
+use zap_stream_core_nostr::queue::EventQueue;
 use zap_stream_db::{
     IngestEndpoint, StreamKeyType, User, UserStream, UserStreamState, ZapStreamDb,
 };
@@ -338,6 +339,10 @@ impl CfApiWrapper {
     /// the previous stream instead of starting a new one.
     /// Matches upstream ZapStreamOverseer::RECONNECT_WINDOW_SECONDS.
     const RECONNECT_WINDOW_SECONDS: u64 = 120;
+
+    pub fn events(&self) -> EventQueue {
+        self.n53.events().clone()
+    }
 
     pub async fn new(
         token: CloudflareToken,
@@ -1154,8 +1159,8 @@ impl CfApiWrapper {
             .n53
             .stream_to_event(stream, extra_tags, Some(alt_text))
             .await?;
-        self.n53.publish(&ev).await?;
-        info!("Published stream event {}", ev.id.to_hex());
+        self.n53.publish(&stream.id, &ev).await;
+        info!("Queued stream event {}", ev.id.to_hex());
         Ok(ev)
     }
 

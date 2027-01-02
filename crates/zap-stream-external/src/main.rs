@@ -226,6 +226,8 @@ async fn main() -> Result<()> {
     }
 
     #[cfg(feature = "cloudflare")]
+    let events;
+    #[cfg(feature = "cloudflare")]
     {
         use zap_stream::http::ZapRouter;
         use zap_stream_api_common::AxumApi;
@@ -241,6 +243,7 @@ async fn main() -> Result<()> {
             settings.client_url.clone(),
         )
         .await?;
+        events = api_impl.events();
         api_impl.setup_webhook().await?;
         // Notification policy setup runs as a background task because Cloudflare
         // validates the webhook URL on destination creation — the HTTP server
@@ -285,6 +288,8 @@ async fn main() -> Result<()> {
         }
     }
     info!("Server closed.");
+    #[cfg(feature = "cloudflare")]
+    events.close().await;
     Ok(())
 }
 

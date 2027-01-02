@@ -19,6 +19,7 @@ use zap_stream_core::listen::ListenerEndpoint;
 use zap_stream_core::overseer::{ConnectResult, Overseer, StatsType};
 use zap_stream_core::pipeline::{PipelineConfig, PipelinePlugin, try_create_listener};
 use zap_stream_core_nostr::n94::{N94Publisher, N94Segment, N94StreamInfo};
+use zap_stream_core_nostr::queue::EventQueue;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -174,8 +175,9 @@ async fn main() -> Result<()> {
     };
 
     // setup overseer
+    let events = EventQueue::new(client);
     let overseer = Arc::new(N94Overseer::new(
-        client,
+        events.clone(),
         args.blossom,
         args.max_blossom_servers,
         args.segment_length,
@@ -216,6 +218,7 @@ async fn main() -> Result<()> {
         }
     }
     info!("Server closed");
+    events.close().await;
     Ok(())
 }
 
@@ -223,6 +226,7 @@ async fn main() -> Result<()> {
 struct N94Overseer {
     stream_info: Arc<RwLock<N94StreamInfo>>,
     publisher: N94Publisher,
+    events: EventQueue,
     capabilities: Vec<VariantType>,
     segment_length: f32,
     bridge_url: Option<String>,
@@ -231,7 +235,7 @@ struct N94Overseer {
 
 impl N94Overseer {
     pub fn new(
-        client: Client,
+        events: EventQueue,
         blossom: Vec<String>,
         max_blossom_servers: usize,
         segment_length: f32,
@@ -241,7 +245,7 @@ impl N94Overseer {
     ) -> Self {
         Self {
             publisher: N94Publisher::new(
-                client.clone(),
+                events.clone(),
                 &blossom,
                 max_blossom_servers,
                 segment_length,
@@ -250,7 +254,8 @@ impl N94Overseer {
             capabilities,
             segment_length,
             bridge_url,
-            client,
+            client: events.client().clone(),
+            events,
         }
     }
 
@@ -291,11 +296,12 @@ impl N94Overseer {
         }
 
         let ev = EventBuilder::new(Kind::LiveEvent, "").tags(tags);
-        let ev = self.client.send_event_builder(ev).await?;
+        let ev = self.client.sign_event_builder(ev).await?;
+        self.events.publish(&stream.id, ev.clone()).await;
 
         info!(
-            "Published NIP-53 bridge event {} with status '{}'",
-            ev.val, stream.status
+            "Queued NIP-53 bridge event {} with status '{}'",
+            ev.id, stream.status
         );
 
         Ok(())

@@ -1,5 +1,8 @@
 pub mod blossom;
 pub mod n94;
+pub mod queue;
+#[cfg(any(test, feature = "test-relay"))]
+pub mod test_relay;
 
 use sha2::{Digest, Sha256};
 use std::io::SeekFrom;

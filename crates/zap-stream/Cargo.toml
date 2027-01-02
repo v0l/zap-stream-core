@@ -88,6 +88,7 @@ nwc = { git = "https://github.com/rust-nostr/nostr.git", pacakge = "nwc", rev = 
 tokio-stream = "0.1"
 
 [dev-dependencies]
+zap-stream-core-nostr = { path = "../core-nostr", features = ["test-relay"] }
 zap-stream-test-db = { path = "../test-db" }
 tempfile = "3.8.1"
 tower = { version = "0.5", features = ["util"] }

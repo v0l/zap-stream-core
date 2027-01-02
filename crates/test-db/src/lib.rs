@@ -4,8 +4,8 @@ mod local;
 use anyhow::{Context, Result, bail};
 use docker::Container;
 use local::LocalServer;
-use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use sqlx::{ConnectOptions, MySqlPool};
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -115,6 +115,15 @@ pub struct TestDb {
 }
 
 impl TestDb {
+    pub fn url(&self) -> String {
+        self.server
+            .options
+            .clone()
+            .database(&self.name)
+            .to_url_lossy()
+            .to_string()
+    }
+
     pub async fn new() -> Self {
         let server = Server::shared().await;
         let name = format!("zst_{}", uuid::Uuid::new_v4().simple());

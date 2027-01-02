@@ -338,5 +338,6 @@ async fn main() -> Result<()> {
         }
     }
     info!("Server closed.");
+    overseer.events().close().await;
     Ok(())
 }

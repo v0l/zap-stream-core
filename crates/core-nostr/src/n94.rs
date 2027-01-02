@@ -1,4 +1,5 @@
 use crate::blossom::{BlobDescriptor, Blossom};
+use crate::queue::EventQueue;
 use anyhow::{Result, bail};
 use futures::future::join_all;
 use nostr_sdk::prelude::EventDeletionRequest;
@@ -53,7 +54,8 @@ pub struct N94Publisher {
     /// List of blossom servers to upload segments to
     blossom_servers: Vec<Blossom>,
     /// Published stream event id
-    stream_id: Arc<Mutex<Option<EventId>>>,
+    stream_id: Arc<Mutex<Option<(String, EventId)>>>,
+    events: EventQueue,
     /// Track slow/failed servers and disable them
     disabled_servers: Arc<Mutex<HashMap<String, u32>>>,
     /// Maximum number of blossom servers to use concurrently
@@ -69,7 +71,7 @@ impl N94Publisher {
     const MAX_FAILURE_COUNT: u32 = 3;
 
     pub fn new(
-        client: Client,
+        events: EventQueue,
         blossom: &Vec<String>,
         max_blossom_servers: usize,
         segment_length: f32,
@@ -77,7 +79,8 @@ impl N94Publisher {
         let (upload_queue_tx, upload_queue_rx) = mpsc::unbounded_channel();
 
         let publisher = Self {
-            client: client.clone(),
+            client: events.client().clone(),
+            events,
             blossom_servers: blossom.iter().map(|s| Blossom::new(s)).collect(),
             stream_id: Arc::new(Mutex::new(None)),
             disabled_servers: Arc::new(Mutex::new(HashMap::new())),
@@ -162,7 +165,7 @@ impl N94Publisher {
 
         let ev = EventBuilder::new(Self::STREAM_KIND, "").tags(tags);
         let ev = self.client.sign_event_builder(ev).await?;
-        self.client.send_event(&ev).await?;
+        self.events.publish(&stream.id, ev.clone()).await;
 
         Ok(ev)
     }
@@ -170,18 +173,19 @@ impl N94Publisher {
     /// Publish a NIP-5E stream event
     pub async fn on_start(&self, stream: N94StreamInfo) -> Result<()> {
         let ev = self.publish_stream(&stream).await?;
-        info!("Published N94 stream {}", ev.id.to_hex());
+        info!("Queued N94 stream {}", ev.id.to_hex());
         {
             let mut stream_id = self.stream_id.lock().await;
-            stream_id.replace(ev.id);
+            stream_id.replace((stream.id, ev.id));
         }
         Ok(())
     }
 
     pub async fn on_end(&self) -> Result<()> {
-        if let Some(stream_id) = self.stream_id.lock().await.take() {
-            let ev = EventBuilder::delete(EventDeletionRequest::new().id(stream_id));
-            self.client.send_event_builder(ev).await?;
+        if let Some((stream, event_id)) = self.stream_id.lock().await.take() {
+            let ev = EventBuilder::delete(EventDeletionRequest::new().id(event_id));
+            let ev = self.client.sign_event_builder(ev).await?;
+            self.events.publish(&stream, ev).await;
         }
         Ok(())
     }
@@ -248,12 +252,13 @@ impl N94Publisher {
     /// Background worker that processes upload queue in order
     async fn upload_worker(self, mut rx: UnboundedReceiver<N94Segment>) {
         while let Some(seg) = rx.recv().await {
-            let stream_event_id = if let Some(stream_id) = *self.stream_id.lock().await {
-                stream_id
-            } else {
-                warn!("Stream ID not set, skipping segment upload");
-                continue;
-            };
+            let (stream, stream_event_id) =
+                if let Some(current) = self.stream_id.lock().await.clone() {
+                    current
+                } else {
+                    warn!("Stream ID not set, skipping segment upload");
+                    continue;
+                };
 
             let signer = match self.client.signer().await {
                 Ok(s) => s,
@@ -319,7 +324,10 @@ impl N94Publisher {
             }
 
             // Create and publish NIP-94 event if we have at least one successful upload
-            match self.create_n94_event(&blobs, stream_event_id, &seg).await {
+            match self
+                .create_n94_event(&blobs, &stream, stream_event_id, &seg)
+                .await
+            {
                 Ok(_) => {}
                 Err(e) => warn!("Failed to create N94 event: {}", e),
             }
@@ -330,6 +338,7 @@ impl N94Publisher {
     async fn create_n94_event(
         &self,
         blobs: &[BlobDescriptor],
+        stream: &str,
         stream_event_id: EventId,
         seg: &N94Segment,
     ) -> Result<()> {
@@ -360,7 +369,7 @@ impl N94Publisher {
             n94 = n94.tag(Tag::parse(["url", &b.url])?);
         }
         let n94 = self.client.sign_event_builder(n94).await?;
-        self.client.send_event(&n94).await?;
+        self.events.publish(stream, n94).await;
 
         Ok(())
     }
