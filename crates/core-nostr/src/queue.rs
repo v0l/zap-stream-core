@@ -1,3 +1,4 @@
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use nostr_sdk::{Client, Event, RelayUrl};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,7 +23,7 @@ pub struct EventQueue {
     lanes: Arc<Mutex<HashMap<LaneKey, Lane>>>,
     tasks: TaskTracker,
     closing: CancellationToken,
-    replace_interval: Duration,
+    replacements: Option<Arc<DefaultKeyedRateLimiter<LaneKey>>>,
     send_timeout: Duration,
 }
 
@@ -40,7 +41,8 @@ impl EventQueue {
             lanes: Default::default(),
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
-            replace_interval,
+            replacements: Quota::with_period(replace_interval)
+                .map(|quota| Arc::new(RateLimiter::keyed(quota))),
             send_timeout,
         }
     }
@@ -92,40 +94,38 @@ impl EventQueue {
     }
 
     async fn run(self, key: LaneKey, wake: Arc<Notify>) {
-        let mut next_replace = Instant::now();
         loop {
-            let cooling = !self.closing.is_cancelled() && Instant::now() < next_replace;
-            let event = {
+            let replaceable = {
                 let mut lanes = self.lanes();
-                let Some(lane) = lanes.get_mut(&key) else {
-                    return;
-                };
-                match lane.pending.front() {
-                    Some(head) if cooling && head.coordinate().is_some() => None,
-                    Some(_) => lane.pending.pop_front(),
-                    None if cooling => None,
+                match lanes.get(&key).and_then(|lane| lane.pending.front()) {
+                    Some(head) => head.coordinate().is_some(),
                     None => {
                         lanes.remove(&key);
-                        return;
+                        break;
                     }
                 }
             };
-            let Some(event) = event else {
+            if replaceable && let Some(limiter) = &self.replacements {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(next_replace) => {}
-                    _ = wake.notified() => {}
+                    _ = limiter.until_key_ready(&key) => {}
                     _ = self.closing.cancelled() => {}
+                    _ = wake.notified() => continue,
                 }
-                continue;
-            };
-            if event.is_expired() {
-                warn!("Dropped expired event {} for {}", event.id, key.0);
-                continue;
             }
-            self.send(&key.0, &event).await;
-            if event.coordinate().is_some() {
-                next_replace = Instant::now() + self.replace_interval;
+            let event = self
+                .lanes()
+                .get_mut(&key)
+                .and_then(|lane| lane.pending.pop_front());
+            match event {
+                Some(event) if event.is_expired() => {
+                    warn!("Dropped expired event {} for {}", event.id, key.0)
+                }
+                Some(event) => self.send(&key.0, &event).await,
+                None => {}
             }
+        }
+        if let Some(limiter) = &self.replacements {
+            limiter.retain_recent();
         }
     }
 

@@ -20,6 +20,7 @@ panic = "unwind"
 ffmpeg-rs-raw = "1.0.0"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 tokio-util = "0.7"
+governor = "0.10"
 anyhow = { version = "1", features = ["backtrace"] }
 async-trait = "0.1"
 tracing = "0.1"
