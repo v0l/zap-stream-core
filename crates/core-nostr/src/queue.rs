@@ -13,8 +13,18 @@ type LaneKey = (RelayUrl, String);
 
 #[derive(Default)]
 struct Lane {
-    pending: VecDeque<Event>,
+    pending: VecDeque<(Instant, Event)>,
     wake: Arc<Notify>,
+}
+
+impl Lane {
+    fn drop_stale(&mut self, ready: Instant, limit: Duration) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|(queued, event)| {
+            event.coordinate().is_some() || ready.max(*queued).elapsed() <= limit
+        });
+        before - self.pending.len()
+    }
 }
 
 #[derive(Clone)]
@@ -63,9 +73,9 @@ impl EventQueue {
             let lane = lanes.entry(key.clone()).or_default();
             if let Some(coordinate) = event.coordinate() {
                 lane.pending
-                    .retain(|old| old.coordinate().as_ref() != Some(&coordinate));
+                    .retain(|(_, old)| old.coordinate().as_ref() != Some(&coordinate));
             }
-            lane.pending.push_back(event.clone());
+            lane.pending.push_back((Instant::now(), event.clone()));
             lane.wake.notify_one();
             if !running {
                 let wake = lane.wake.clone();
@@ -94,28 +104,49 @@ impl EventQueue {
     }
 
     async fn run(self, key: LaneKey, wake: Arc<Notify>) {
+        let mut ready = Instant::now();
         loop {
-            let replaceable = {
+            let (dropped, replaceable) = {
                 let mut lanes = self.lanes();
-                match lanes.get(&key).and_then(|lane| lane.pending.front()) {
-                    Some(head) => head.coordinate().is_some(),
-                    None => {
-                        lanes.remove(&key);
-                        break;
-                    }
+                let (dropped, replaceable) = match lanes.get_mut(&key) {
+                    Some(lane) => (
+                        lane.drop_stale(ready, self.send_timeout),
+                        lane.pending
+                            .front()
+                            .map(|(_, head)| head.coordinate().is_some()),
+                    ),
+                    None => (0, None),
+                };
+                if replaceable.is_none() {
+                    lanes.remove(&key);
                 }
+                (dropped, replaceable)
             };
-            if replaceable && let Some(limiter) = &self.replacements {
+            if dropped > 0 {
+                warn!(
+                    "Dropped {dropped} event(s) for {} that waited over {:?}",
+                    key.0, self.send_timeout
+                );
+            }
+            let Some(replaceable) = replaceable else {
+                break;
+            };
+            if replaceable
+                && let Some(limiter) = &self.replacements
+                && limiter.check_key(&key).is_err()
+            {
                 tokio::select! {
                     _ = limiter.until_key_ready(&key) => {}
                     _ = self.closing.cancelled() => {}
                     _ = wake.notified() => continue,
                 }
+                ready = Instant::now();
             }
             let event = self
                 .lanes()
                 .get_mut(&key)
-                .and_then(|lane| lane.pending.pop_front());
+                .and_then(|lane| lane.pending.pop_front())
+                .map(|(_, event)| event);
             match event {
                 Some(event) if event.is_expired() => {
                     warn!("Dropped expired event {} for {}", event.id, key.0)
@@ -186,6 +217,46 @@ mod tests {
         events.into_iter().map(|e| e.content).collect()
     }
 
+    fn backlog(queue: &EventQueue) -> usize {
+        queue.lanes().values().map(|lane| lane.pending.len()).sum()
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_cannot_keep_up_keeps_a_bounded_backlog() {
+        let silent = TestRelay::silent().await;
+        let slow = TestRelay::slow(Duration::from_millis(100)).await;
+        for relay in [silent, slow] {
+            let queue = queue(&[&relay], Duration::ZERO).await;
+            let keys = Keys::generate();
+            for i in 0..50 {
+                queue.publish("s", note(&keys, &i.to_string())).await;
+            }
+            queue.publish("s", live(&keys, "state")).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(backlog(&queue), 0);
+            let received = contents(relay.received());
+            assert_eq!(received.last().map(String::as_str), Some("state"));
+            assert!(received.len() < 51);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answering_relay_gets_every_event_in_order() {
+        let relay = TestRelay::answering().await;
+        let queue = queue(&[&relay], Duration::from_millis(500)).await;
+        let keys = Keys::generate();
+        queue.publish("s", live(&keys, "start")).await;
+        relay.wait_for(1).await;
+        queue.publish("s", live(&keys, "update")).await;
+        let notes: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+        for content in &notes {
+            queue.publish("s", note(&keys, content)).await;
+        }
+        let received = contents(relay.wait_for(22).await);
+        assert_eq!(received[..2], ["start", "update"]);
+        assert_eq!(received[2..], notes);
+    }
+
     #[tokio::test]
     async fn silent_relay_delays_neither_the_caller_nor_other_relays() {
         let (silent, healthy) = (TestRelay::silent().await, TestRelay::answering().await);
@@ -197,7 +268,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
         assert_eq!(contents(healthy.wait_for(2).await), ["a", "b"]);
         assert!(started.elapsed() < Duration::from_millis(300));
-        assert_eq!(contents(silent.wait_for(2).await), ["a", "b"]);
+        assert_eq!(contents(silent.wait_for(1).await), ["a"]);
     }
 
     #[tokio::test]

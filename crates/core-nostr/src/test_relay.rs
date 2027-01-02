@@ -14,11 +14,15 @@ pub struct TestRelay {
 
 impl TestRelay {
     pub async fn answering() -> Self {
-        Self::start(true).await
+        Self::start(Some(Duration::ZERO)).await
+    }
+
+    pub async fn slow(delay: Duration) -> Self {
+        Self::start(Some(delay)).await
     }
 
     pub async fn silent() -> Self {
-        Self::start(false).await
+        Self::start(None).await
     }
 
     pub fn received(&self) -> Vec<Event> {
@@ -37,7 +41,7 @@ impl TestRelay {
         self.received()
     }
 
-    async fn start(answer: bool) -> Self {
+    async fn start(answer: Option<Duration>) -> Self {
         let received = Arc::new(Mutex::new(Vec::new()));
         let seen = received.clone();
         let app = Router::new().route(
@@ -54,7 +58,7 @@ impl TestRelay {
     }
 }
 
-async fn serve(mut socket: WebSocket, seen: Arc<Mutex<Vec<Event>>>, answer: bool) {
+async fn serve(mut socket: WebSocket, seen: Arc<Mutex<Vec<Event>>>, answer: Option<Duration>) {
     while let Some(Ok(message)) = socket.recv().await {
         let Message::Text(text) = message else {
             continue;
@@ -65,7 +69,11 @@ async fn serve(mut socket: WebSocket, seen: Arc<Mutex<Vec<Event>>>, answer: bool
         let event = event.into_owned();
         let ok = RelayMessage::ok(event.id, true, "").as_json();
         seen.lock().unwrap().push(event);
-        if answer && socket.send(Message::Text(ok.into())).await.is_err() {
+        let Some(delay) = answer else {
+            continue;
+        };
+        tokio::time::sleep(delay).await;
+        if socket.send(Message::Text(ok.into())).await.is_err() {
             break;
         }
     }
